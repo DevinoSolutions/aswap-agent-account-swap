@@ -485,6 +485,33 @@ class WeeklyAnchorStore:
         """Record (or with ``when=None`` clear) a cancel made by hand."""
         self._update(identity, {"cancelledAt": when})
 
+    def note_resets_held(self, identity: Identity, resets: list[dict]) -> None:
+        """Remember the unspent limit resets claude.ai listed while the plan
+        was paid (owner ask 2026-11-29). claude.ai stops listing them once the
+        plan lapses, but they keep their own expiry, so this last paid reading
+        is what a revived account may get back. Call only while the plan is
+        paid: an empty list then means none are left."""
+        now_iso = _iso(self.clock())
+        key = identity_key(identity)
+        keep = [
+            {k: r.get(k) for k in ("id", "name", "left", "expiresAt")}
+            for r in resets or []
+            if isinstance(r, dict)
+        ]
+        with self._lock():
+            rows = self.rows()
+            row = rows.get(key)
+            if row is None:
+                if not keep:
+                    return
+                row = rows[key] = _new_row(identity)
+            old = row.get("resetsHeld") if isinstance(row.get("resetsHeld"), dict) else None
+            if old is not None and old.get("resets") == keep:
+                old["seenAt"] = now_iso  # same reading: just refresh when
+            else:
+                row["resetsHeld"] = {"seenAt": now_iso, "resets": keep}
+            self._save(rows)
+
     def note_resets_used(
         self,
         identity: Identity,
@@ -625,6 +652,9 @@ def _merge_row(mine: dict, theirs: dict) -> dict:
     cancels = [r["cancelledAt"] for r in (mine, theirs) if isinstance(r.get("cancelledAt"), str)]
     if cancels:  # the latest recorded cancel wins, whichever machine saw it
         merged["cancelledAt"] = max(cancels, key=lambda v: _parse(v) or datetime.min.replace(tzinfo=timezone.utc))
+    helds = [r["resetsHeld"] for r in (mine, theirs) if isinstance(r.get("resetsHeld"), dict)]
+    if helds:  # the latest paid-plan reading wins, whichever machine made it
+        merged["resetsHeld"] = max(helds, key=lambda h: str(h.get("seenAt") or ""))
     used: dict[str, dict] = {}
     for r in [*(mine.get("resetsUsed") or []), *(theirs.get("resetsUsed") or [])]:
         if isinstance(r, dict) and r.get("id"):

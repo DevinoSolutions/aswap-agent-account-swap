@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from claude_swap import billing_session as bs
 from claude_swap import token_push as tp
 from claude_swap import weekly_anchor as wa
-from claude_swap.billing import billing_text, has_no_plan, limit_resets_text, live_resets_used, resets_used_text
+from claude_swap.billing import billing_text, has_no_plan, held_resets, held_resets_text, limit_resets_text, live_resets_used, resets_used_text
 from claude_swap.printer import accent, dimmed, error, muted
 
 
@@ -258,7 +258,7 @@ def _status(sw, args) -> None:
     present = {f"{r['email']}|{(i[3] or '')}" for r, i in zip(rows, info)}
     removed = [
         {"email": r["email"], "lastSlot": r.get("lastSlot"), "weeklyReset": wa.weekly_view(r),
-         "resetsUsed": live_resets_used(r)}
+         "resetsUsed": live_resets_used(r), "resetsHeld": held_resets_text(r)}
         for k, r in sw._anchors.rows().items()
         if k not in present
     ]
@@ -272,6 +272,10 @@ def _status(sw, args) -> None:
         resets = limit_resets_text(r["billing"])
         if resets:
             print(f"     Resets: {resets}")
+        held = held_resets_text({"resetsHeld": {"resets": (r["billing"] or {}).get("heldResets"),
+                                                "seenAt": (r["billing"] or {}).get("heldResetsSeenAt")}})
+        if held:
+            print(f"     Resets held: {held}")
         used = resets_used_text({"resetsUsed": r["resetsUsed"]})
         if used:
             print(dimmed(f"     Resets used: {used}"))
@@ -279,6 +283,8 @@ def _status(sw, args) -> None:
         print(dimmed("Remembered (not in aswap):"))
         for r in removed:
             print(f"  {r['email']} (was slot {r['lastSlot']})  Weekly: {wa.weekly_text(r['weeklyReset']) or 'unknown'}")
+            if r["resetsHeld"]:
+                print(f"     Resets held: {r['resetsHeld']}")
             used = resets_used_text({"resetsUsed": r["resetsUsed"]})
             if used:
                 print(dimmed(f"     Resets used: {used}"))
@@ -469,6 +475,8 @@ def _plan(sw, args) -> None:
             "quotasIfNow": plan["quotasIfNow"],
             "windowsHours": plan["windows"],
             "resetsUsed": live_resets_used(row),
+            "resetsHeld": held_resets(row)[0] if state != "active" else [],
+            "resetsHeldText": held_resets_text(row) if state != "active" else None,
         }
         if renewal is not None:
             item["renewal"] = {
@@ -492,6 +500,8 @@ def _plan(sw, args) -> None:
             when =datetime.fromisoformat(r["recommendedAt"]).astimezone()
             print(f"     buy now -> {r['quotasIfNow']} weekly quotas (next reset in {r['nextResetInHours']}h)")
             print(f"     best: {when:%a %b %d %H:%M} local -> {r['quotas']} quotas (windows h: {r['windowsHours']})")
+            if r.get("resetsHeldText"):
+                print(f"     resets it may bring back: {r['resetsHeldText']}")
             used = resets_used_text({"resetsUsed": r.get("resetsUsed")})
             if used:
                 print(dimmed(f"     resets already used (gone if brought back before they expire): {used}"))
