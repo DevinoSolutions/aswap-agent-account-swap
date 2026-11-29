@@ -68,6 +68,7 @@ from claude_swap.billing import (
     billing_text,
     billing_view,
     has_no_plan,
+    held_resets,
     limit_resets_text,
     looks_lapsed,
 )
@@ -2452,6 +2453,10 @@ class ClaudeAccountSwitcher:
                     period_start=period_start(row),
                     cancelled_at=(row or {}).get("cancelledAt"),
                 )
+                if has_no_plan(views[num]):
+                    held, seen = held_resets(row)
+                    if held:  # claude.ai hides them now; the last paid reading
+                        views[num]["heldResets"], views[num]["heldResetsSeenAt"] = held, seen
             return views
         except Exception:
             self._logger.debug("Billing refresh failed", exc_info=True)

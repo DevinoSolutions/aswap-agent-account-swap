@@ -552,6 +552,52 @@ class TestLimitResets:
         assert (r["id"], r["used"]) == ("w", 1) and r["seenAt"] and "usedAt" not in r
         assert billing.resets_used_text(anchors.get(("a@example.com", "org-1"))).startswith("7d used by ")
 
+    def test_refresh_keeps_the_last_paid_reading_after_lapse(self, tmp_path, monkeypatch):
+        from claude_swap import billing_session as bs
+        from claude_swap.weekly_anchor import WeeklyAnchorStore
+
+        fable = [{"id": "f", "name": "Fable", "left": 3, "total": 3,
+                  "expiresAt": "2099-03-09T07:59:00+00:00", "usableNow": True}]
+        details = {"value": dict(_ACTIVE)}
+        listed = {"value": fable}
+        monkeypatch.setattr(bs, "fetch_subscription_details", lambda key, org: dict(details["value"]))
+        monkeypatch.setattr(bs, "fetch_reset_state", lambda key, org: (list(listed["value"]), []))
+        sessions = FakeSessions({("a@example.com", "org-1"): {"sessionKey": "sk", "status": "ok"}})
+        anchors = WeeklyAnchorStore(tmp_path)
+        clock = {"t": 1_800_000_000.0}
+        cache = billing.BillingCache(tmp_path, sessions=sessions, anchors=anchors, clock=lambda: clock["t"])
+        cache.refresh(self.INFO)
+        ident = ("a@example.com", "org-1")
+        assert anchors.get(ident)["resetsHeld"]["resets"][0]["left"] == 3
+        # The plan lapses: claude.ai stops listing resets; the paid reading stays.
+        details["value"] = {"periodEnd": "2020-01-01T00:00:00+00:00", "cancelAtPeriodEnd": True,
+                            "status": "canceled", "interval": "monthly", "keys": []}
+        listed["value"] = []
+        clock["t"] += 10 * 86400
+        cache.refresh(self.INFO, force=True)
+        held, seen = billing.held_resets(anchors.get(ident))
+        assert [(r["name"], r["left"]) for r in held] == [("Fable", 3)] and seen
+        assert billing.held_resets_text(anchors.get(ident)).startswith("Fable ×3 until ")
+
+    def test_paid_reading_with_none_left_clears_the_held_ones(self, tmp_path):
+        from claude_swap.weekly_anchor import WeeklyAnchorStore
+
+        anchors = WeeklyAnchorStore(tmp_path)
+        ident = ("a@example.com", "org-1")
+        anchors.note_resets_held(ident, [{"id": "f", "name": "Fable", "left": 1,
+                                          "expiresAt": "2099-03-09T07:59:00+00:00"}])
+        anchors.note_resets_held(ident, [])
+        assert billing.held_resets(anchors.get(ident))[0] == []
+        assert billing.held_resets_text(anchors.get(ident)) is None
+
+    def test_held_resets_merge_keeps_the_latest_reading(self):
+        from claude_swap.weekly_anchor import _merge_row
+
+        old = {"email": "x", "tiers": {}, "resetsHeld": {"seenAt": "2026-11-20T00:00:00+00:00", "resets": [{"id": "a"}]}}
+        new = {"email": "x", "tiers": {}, "resetsHeld": {"seenAt": "2026-11-27T00:00:00+00:00", "resets": []}}
+        assert _merge_row(old, new)["resetsHeld"]["resets"] == []
+        assert _merge_row(new, old)["resetsHeld"]["resets"] == []
+
     def test_view_drops_expired_resets(self):
         record = {"source": "exact", "currentPeriodEnd": "2099-01-01T00:00:00+00:00",
                   "subscriptionStatus": "active", "limitResets": _RESETS}

@@ -408,6 +408,40 @@ CANCELLING_MARK = "⏳"  # cancelled, paid time still left
 _CANCELLED_STATUSES = frozenset({"canceled", "cancelled", "none"})
 
 
+def _paid_now(row: dict, now: float) -> bool:
+    """The billing row shows a plan that is paid up right now (claude.ai only
+    lists limit resets then)."""
+    if row.get("subscriptionStatus") in _CANCELLED_STATUSES or row.get("subscriptionStatus") is None:
+        return False
+    end = _parse_iso(row["currentPeriodEnd"]) if isinstance(row.get("currentPeriodEnd"), str) else None
+    return end is None or end.timestamp() > now
+
+
+def held_resets(anchor_row: dict | None, now: float | None = None) -> tuple[list[dict], str | None]:
+    """The unspent resets of the account's last paid reading
+    (``WeeklyAnchorStore.note_resets_held``) that have not expired, and when
+    that reading was made."""
+    held = (anchor_row or {}).get("resetsHeld")
+    if not isinstance(held, dict):
+        return [], None
+    rows = live_limit_resets({"limitResets": held.get("resets")}, time.time() if now is None else now)
+    return rows, held.get("seenAt") if isinstance(held.get("seenAt"), str) else None
+
+
+def held_resets_text(anchor_row: dict | None, now: float | None = None) -> str | None:
+    """``Fable ×3 until Mar 9 2027 02:59 (last seen Nov 27 while paid)``: what a
+    lapsed account may get back when it is paid for again."""
+    rows, seen = held_resets(anchor_row, now)
+    text = limit_resets_text({"limitResets": rows}, now) if rows else None
+    if not text:
+        return None
+    when = _parse_iso(seen) if seen else None
+    if when is not None:
+        local = when.astimezone()
+        text += f" (last seen {local.strftime('%b')} {local.day} while paid)"
+    return text
+
+
 def is_cancelled(view: dict | None) -> bool:
     """A cancelled plan: still running to its end, or already lapsed.
 
@@ -727,6 +761,11 @@ class BillingCache:
                     self.anchors.note_resets_used(identity, result["used"])
                 except Exception:
                     _logger.debug("anchor resets-used note failed", exc_info=True)
+            if self.anchors is not None and result["resets"] is not None and _paid_now(row, now):
+                try:
+                    self.anchors.note_resets_held(identity, result["resets"])
+                except Exception:
+                    _logger.debug("anchor resets-held note failed", exc_info=True)
         try:
             self._save(rows)
         except OSError as e:

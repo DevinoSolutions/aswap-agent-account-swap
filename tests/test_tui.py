@@ -3110,3 +3110,14 @@ class TestThemeWiring:
             assert app._theme_name == "light"
             assert app.theme == "aswap-light"
             assert json.loads((tmp_path / "settings.json").read_text())["ui"]["theme"] == "light"
+
+
+def test_lapsed_card_notes_the_resets_it_held_while_paid():
+    from claude_swap.tui.widgets import _held_note
+
+    billing = {"heldResets": [{"id": "f", "name": "Fable", "left": 3, "expiresAt": "2099-03-09T07:59:00+00:00"},
+                              {"id": "w", "name": "Weekly", "left": 1, "expiresAt": "2099-12-10T22:00:00+00:00"}],
+               "heldResetsSeenAt": "2026-11-27T12:00:00+00:00"}
+    assert _held_note(billing).startswith("↻ held 7d 1 · Fable 3 (seen Nov 27")
+    assert _held_note(billing, short=True) == "↻ held 7d 1 · Fable 3"
+    assert _held_note({}) is None

@@ -223,6 +223,24 @@ def _reset_kind_notes(billing: dict | None, now: float) -> dict[str, str]:
     return out
 
 
+def _held_note(billing: dict | None, short: bool = False) -> str | None:
+    """``↻ held 7d 1 · Fable 3 (seen Nov 27)``: the unspent resets of a lapsed
+    account's last paid reading, which it may get back when paid again."""
+    held = (billing or {}).get("heldResets")
+    if not held:
+        return None
+    parts = [f"{label} {count}" for label, count, *_ in limit_reset_kinds({"limitResets": held})]
+    if not parts:
+        return None
+    note = f"{RESET_MARK} held " + " · ".join(parts)
+    seen = (billing or {}).get("heldResetsSeenAt")
+    when = _parse_iso(seen) if isinstance(seen, str) else None
+    if when is not None and not short:
+        local = when.astimezone()
+        note += f" (seen {local.strftime('%b')} {local.day} while paid)"
+    return note
+
+
 def _bar_reset_kind(label: str) -> str:
     """The reset kind a usage row's bar belongs to: weekly rows → ``7d``."""
     return "7d" if label in ("7d", "Weekly") else label
@@ -272,6 +290,10 @@ def account_card_text(
         # still measured and stored (--json has it).
         text.append("\n    ")
         text.append(NO_PLAN_USAGE_NOTE, style=palette.muted)
+        held = _held_note(acc.billing)
+        if held:
+            text.append("\n    ")
+            text.append(held, style=palette.muted)
         _append_billing(text, acc, palette, width, now)
         return text
 
@@ -440,6 +462,9 @@ def mini_account_text(
     kinds = _reset_kind_notes(acc.billing, now)
     if has_no_plan(acc.billing):
         text.append(NO_PLAN_USAGE_NOTE, style=palette.muted)
+        held = _held_note(acc.billing, short=True)
+        if held:
+            text.append(f"  {held}", style=palette.muted)
         _append_mini_resets(text, kinds, set(), palette)
         return text
 
