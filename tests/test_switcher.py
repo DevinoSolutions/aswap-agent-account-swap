@@ -12186,3 +12186,18 @@ class TestSessionShellGuardCoversEveryMutator:
         s = self._switcher(sample_sequence_data, monkeypatch)
         with pytest.raises(SwitchError):
             s.unset_alias("2")
+
+
+def test_a_reset_drop_rereads_that_accounts_resets_once():
+    from types import SimpleNamespace
+    from claude_swap.switcher import ClaudeAccountSwitcher
+
+    expired = []
+    sw = ClaudeAccountSwitcher.__new__(ClaudeAccountSwitcher)
+    sw._billing = SimpleNamespace(records=lambda ids: {"3": {"limitResetsAt": 100.0}, "4": {"limitResetsAt": 500.0}},
+                                  expire=expired.append)
+    ids = {"3": ("a@x", "o"), "4": ("b@x", "o")}
+    entries = {"3": SimpleNamespace(reset_drop_at=200.0), "4": SimpleNamespace(reset_drop_at=200.0)}
+    sw._reread_resets_after_drops(ids, entries)
+    sw._reread_resets_after_drops(ids, entries)  # the read failed: not again
+    assert expired == [("a@x", "o")]

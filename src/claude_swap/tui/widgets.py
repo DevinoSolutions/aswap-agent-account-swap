@@ -235,7 +235,9 @@ def _held_note(billing: dict | None, short: bool = False) -> str | None:
     note = f"{RESET_MARK} held " + " · ".join(parts)
     seen = (billing or {}).get("heldResetsSeenAt")
     when = _parse_iso(seen) if isinstance(seen, str) else None
-    if when is not None and not short:
+    if (billing or {}).get("heldResetsInferred"):
+        note += " (inferred)" if short else " (inferred from usage history)"
+    elif when is not None and not short:
         local = when.astimezone()
         note += f" (seen {local.strftime('%b')} {local.day} while paid)"
     return note

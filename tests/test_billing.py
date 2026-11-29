@@ -912,3 +912,11 @@ class TestNoPlanListing:
         assert plain[0] == NO_PLAN_USAGE_NOTE
         assert not any("12%" in line for line in plain)
         assert [line.split()[1] for line in plain[1:]] == ["Weekly:", "Bills:"]
+
+
+def test_inferred_held_resets_say_so():
+    row = {"resetsHeld": {"seenAt": "2026-11-25T23:00:00+00:00", "source": "usage-history",
+                          "resets": [{"id": "full-reset-2611", "name": "Weekly", "left": 1,
+                                      "expiresAt": "2099-12-10T22:00:00+00:00"}]}}
+    text = billing.held_resets_text(row)
+    assert text.startswith("7d ×1 until ") and "inferred: unused per aswap's usage history until the plan ended Nov 25" in text

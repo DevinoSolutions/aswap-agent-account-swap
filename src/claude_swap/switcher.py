@@ -2384,7 +2384,7 @@ class ClaudeAccountSwitcher:
         """
         accounts_info = self._build_accounts_info()
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
-        billing = self._billing_views(accounts_info)
+        billing = self._billing_views(accounts_info, entries)
         weekly = self._weekly_views(accounts_info)
         cvp_nums = self.cvp_accounts()
         seq_data = self._get_sequence_data() or {}
@@ -2429,7 +2429,9 @@ class ClaudeAccountSwitcher:
         )
 
     def _billing_views(
-        self, accounts_info: list[tuple[int, str, str, str, bool, str, str]]
+        self,
+        accounts_info: list[tuple[int, str, str, str, bool, str, str]],
+        entries: dict | None = None,
     ) -> dict[str, dict | None]:
         """Slot → ``billing.billing_view``, refreshing due anchors first.
 
@@ -2438,6 +2440,7 @@ class ClaudeAccountSwitcher:
         """
         identities = {str(i[0]): (i[1], i[3] or "") for i in accounts_info}
         try:
+            self._reread_resets_after_drops(identities, entries)
             self._billing.refresh(accounts_info)
             records = self._billing.records(identities)
             try:
@@ -2457,10 +2460,28 @@ class ClaudeAccountSwitcher:
                     held, seen = held_resets(row)
                     if held:  # claude.ai hides them now; the last paid reading
                         views[num]["heldResets"], views[num]["heldResetsSeenAt"] = held, seen
+                        views[num]["heldResetsInferred"] = (row.get("resetsHeld") or {}).get("source") == "usage-history"
             return views
         except Exception:
             self._logger.debug("Billing refresh failed", exc_info=True)
             return {}
+
+    def _reread_resets_after_drops(self, identities: dict[str, tuple[str, str]], entries: dict | None) -> None:
+        """A usage poll saw a weekly % fall within its week (a limit reset was
+        spent, maybe on the claude.ai page): read the account's resets now,
+        while its plan is still paid, so the spend is remembered."""
+        if not entries:
+            return
+        records = self._billing.records(identities)
+        for num, entry in entries.items():
+            dropped = getattr(entry, "reset_drop_at", None)
+            if not dropped or num not in identities:
+                continue
+            read_at = (records.get(num) or {}).get("limitResetsAt") or 0
+            asked = self.__dict__.setdefault("_reset_drop_rereads", set())
+            if dropped > read_at and (num, dropped) not in asked:
+                asked.add((num, dropped))  # once per drop, even if the read fails
+                self._billing.expire(identities[num])
 
     def _slot_tier(self, num: str, email: str, org_uuid: str) -> str | None:
         """The slot's rate-limit tier: profile (billing cache), else credentials."""
@@ -7497,7 +7518,7 @@ class ClaudeAccountSwitcher:
 
         accounts_info = self._build_accounts_info()
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
-        billing = self._billing_views(accounts_info)
+        billing = self._billing_views(accounts_info, entries)
         weekly = self._weekly_views(accounts_info)
 
         if json_output:

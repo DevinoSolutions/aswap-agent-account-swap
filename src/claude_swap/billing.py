@@ -436,9 +436,12 @@ def held_resets_text(anchor_row: dict | None, now: float | None = None) -> str |
     if not text:
         return None
     when = _parse_iso(seen) if seen else None
+    inferred = ((anchor_row or {}).get("resetsHeld") or {}).get("source") == "usage-history"
     if when is not None:
         local = when.astimezone()
-        text += f" (last seen {local.strftime('%b')} {local.day} while paid)"
+        day = f"{local.strftime('%b')} {local.day}"
+        text += (f" (inferred: unused per aswap's usage history until the plan ended {day})" if inferred
+                 else f" (last seen {day} while paid)")
     return text
 
 

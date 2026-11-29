@@ -272,8 +272,10 @@ def _status(sw, args) -> None:
         resets = limit_resets_text(r["billing"])
         if resets:
             print(f"     Resets: {resets}")
-        held = held_resets_text({"resetsHeld": {"resets": (r["billing"] or {}).get("heldResets"),
-                                                "seenAt": (r["billing"] or {}).get("heldResetsSeenAt")}})
+        b = r["billing"] or {}
+        held = held_resets_text({"resetsHeld": {
+            "resets": b.get("heldResets"), "seenAt": b.get("heldResetsSeenAt"),
+            "source": "usage-history" if b.get("heldResetsInferred") else None}})
         if held:
             print(f"     Resets held: {held}")
         used = resets_used_text({"resetsUsed": r["resetsUsed"]})
