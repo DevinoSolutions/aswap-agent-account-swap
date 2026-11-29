@@ -1682,3 +1682,28 @@ class TestStruckFingerprintHygiene:
         )
         store.clear_dead_token(["1"], ident)
         assert store.entries(ident)["1"].struck_fingerprint is None
+
+
+class TestResetDrop:
+    WEEK = "2099-12-04T16:00:00.123+00:00"
+
+    def _u(self, pct, fable=None, week=None):
+        u = {"seven_day": {"pct": pct, "resets_at": week or self.WEEK}}
+        if fable is not None:
+            u["scoped"] = [{"name": "Fable", "pct": fable, "resets_at": week or self.WEEK}]
+        return u
+
+    def test_a_fall_within_the_week_is_a_spent_reset(self):
+        from claude_swap.usage_store import reset_drop
+
+        assert reset_drop(self._u(100, 48), self._u(0, 0)) == [("7d", 100.0, 0.0), ("Fable", 48.0, 0.0)]
+        # the week end jitters by a second between reads
+        assert reset_drop(self._u(99), self._u(9, week="2099-12-04T15:59:59.9+00:00")) == [("7d", 99.0, 9.0)]
+
+    def test_rollover_growth_and_noise_are_not(self):
+        from claude_swap.usage_store import reset_drop
+
+        assert reset_drop(self._u(100), self._u(2, week="2099-12-11T16:00:00+00:00")) == []  # weekly rollover
+        assert reset_drop(self._u(40), self._u(55)) == []
+        assert reset_drop(self._u(40), self._u(39)) == []  # rounding wobble
+        assert reset_drop(None, self._u(5)) == []

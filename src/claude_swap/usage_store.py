@@ -29,6 +29,7 @@ batch, not one request.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 import logging
 import time
 import uuid
@@ -72,6 +73,43 @@ LEGACY_CLAIM_TTL_S = scaled(10.0)  # additive-schema overlap with older collecto
 # than this. Paired with a global one-sweep-per-MIN_FORCED_AGE_S stamp, so a
 # looping caller cannot melt the endpoint either.
 MIN_FORCED_AGE_S = scaled(30.0)
+
+
+RESET_DROP_MIN_PCT = 3.0
+RESET_DROP_SAME_WEEK_S = 300
+
+
+def _window_points(usage: object) -> dict[str, tuple[float, float]]:
+    """``{"7d": (pct, week-end epoch), <model>: ...}`` from a ``lastGood``."""
+    out: dict[str, tuple[float, float]] = {}
+    if not isinstance(usage, dict):
+        return out
+    windows = [("7d", usage.get("seven_day"))]
+    windows += [(s.get("name"), s) for s in usage.get("scoped") or [] if isinstance(s, dict)]
+    for name, w in windows:
+        if not name or not isinstance(w, dict):
+            continue
+        pct, ends = w.get("pct"), w.get("resets_at")
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not isinstance(ends, str):
+            continue
+        try:
+            out[name] = (float(pct), datetime.fromisoformat(ends).timestamp())
+        except ValueError:
+            continue
+    return out
+
+
+def reset_drop(old: object, new: object) -> list[tuple[str, float, float]]:
+    """Windows whose % fell while their week end stayed put: only a claude.ai
+    limit reset does that (the weekly rollover moves the week end on). Empty
+    when nothing fell. ``resets_at`` jitters by a second, hence the slack."""
+    before, after = _window_points(old), _window_points(new)
+    out = []
+    for name, (pct, ends) in after.items():
+        prev = before.get(name)
+        if prev and abs(prev[1] - ends) <= RESET_DROP_SAME_WEEK_S and prev[0] - pct >= RESET_DROP_MIN_PCT:
+            out.append((name, prev[0], pct))
+    return out
 
 
 def _live_claim(
@@ -313,6 +351,10 @@ class UsageEntry:
     # Appended to preserve positional compatibility for the older read-model
     # fields while exposing whether a fetch lease is currently live.
     claim_until: float | None = None
+    # When a poll saw 7d or a model's weekly % fall within the same week: a
+    # claude.ai limit reset was spent (``reset_drop``). The switcher then
+    # re-reads the account's resets while its plan is still paid.
+    reset_drop_at: float | None = None
 
     def fresh(self, now: float, ttl: float = SERVE_TTL_S) -> bool:
         return self.fetched_at is not None and (now - self.fetched_at) <= ttl
@@ -972,6 +1014,7 @@ class UsageStore:
                 struck_fingerprint=row.get("struckFingerprint"),
                 trust_extended=trust_extended,
                 claim_until=claim_until,
+                reset_drop_at=_num_or_none(row.get("resetDropAt")),
             )
         return out
 
@@ -1109,6 +1152,15 @@ class UsageStore:
                 return
             row["lastAttemptAt"] = now
             if rec.error is None:
+                drop = reset_drop(row.get("lastGood"), rec.usage)
+                if drop:
+                    row["resetDropAt"] = now
+                    row["resetDrop"] = drop
+                    logging.getLogger("claude-swap").info(
+                        "↻ Account %s (%s): %s", num, row.get("email"),
+                        ", ".join(f"{k} {a:.0f}% -> {b:.0f}%" for k, a, b in drop)
+                        + " within the same week: a limit reset was used",
+                    )
                 row["lastGood"] = rec.usage
                 row["fetchedAt"] = now
                 # Replace the old, possibly due plan in the outcome transaction

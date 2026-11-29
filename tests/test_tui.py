@@ -3121,3 +3121,12 @@ def test_lapsed_card_notes_the_resets_it_held_while_paid():
     assert _held_note(billing).startswith("↻ held 7d 1 · Fable 3 (seen Nov 27")
     assert _held_note(billing, short=True) == "↻ held 7d 1 · Fable 3"
     assert _held_note({}) is None
+
+
+def test_inferred_held_note():
+    from claude_swap.tui.widgets import _held_note
+
+    b = {"heldResets": [{"id": "w", "name": "Weekly", "left": 1, "expiresAt": "2099-12-10T22:00:00+00:00"}],
+         "heldResetsSeenAt": "2026-11-25T23:00:00+00:00", "heldResetsInferred": True}
+    assert _held_note(b) == "↻ held 7d 1 (inferred from usage history)"
+    assert _held_note(b, short=True) == "↻ held 7d 1 (inferred)"
