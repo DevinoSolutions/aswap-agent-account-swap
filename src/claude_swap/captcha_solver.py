@@ -105,6 +105,12 @@ async def solve_funcaptcha_on_nd_tab(
 ) -> bool:
     """Solve FunCaptcha on a nodriver tab by connecting Playwright for clicks.
 
+    Playwright connects to the same Chrome via CDP as nodriver. Two CDP clients
+    share the page, so this function does ONLY screenshots and mouse clicks —
+    never navigation, evaluate(), or state changes that could race with
+    nodriver's own polling loop. The caller (_WallWatch) pauses its poll while
+    this runs, so the two clients are not interleaved in practice.
+
     Returns True if solved, False if the atom can't solve it.
     """
     from playwright.async_api import async_playwright
