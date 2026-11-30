@@ -35,6 +35,7 @@ import webbrowser
 from pathlib import Path
 
 from claude_swap.inbox import (
+    CLAUDE_AI_HOST,
     SENDER_DOMAIN,
     InboxError,
     from_anthropic,
@@ -383,7 +384,7 @@ class GmailSource(_ApiSource):
     def snapshot(self) -> set[str]:
         return set(self._ids())
 
-    def find_link(self, account_email: str, seen: set[str]) -> str | None:
+    def find_link(self, account_email: str, seen: set[str], host: str = CLAUDE_AI_HOST) -> str | None:
         for mid in self._ids():  # newest first
             if mid in seen:
                 continue
@@ -394,7 +395,7 @@ class GmailSource(_ApiSource):
             data = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
             if not from_anthropic(data):
                 continue
-            link = pick_link(message_links(data), account_email)
+            link = pick_link(message_links(data, host), account_email)
             if link:
                 return link
         return None
@@ -421,7 +422,7 @@ class OutlookSource(_ApiSource):
     def snapshot(self) -> set[str]:
         return {m["id"] for m in self._recent()}
 
-    def find_link(self, account_email: str, seen: set[str]) -> str | None:
+    def find_link(self, account_email: str, seen: set[str], host: str = CLAUDE_AI_HOST) -> str | None:
         for msg in self._recent():  # newest first
             if msg["id"] in seen:
                 continue
@@ -429,7 +430,7 @@ class OutlookSource(_ApiSource):
             body = str((msg.get("body") or {}).get("content") or "")
             if not (from_anthropic(sender) or from_anthropic(body)):
                 continue
-            link = pick_link(text_links(body), account_email)
+            link = pick_link(text_links(body, host), account_email)
             if link:
                 return link
         return None

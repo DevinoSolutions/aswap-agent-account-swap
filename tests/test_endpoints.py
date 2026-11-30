@@ -20,7 +20,8 @@ from claude_swap import endpoints, gate, oauth
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in (endpoints.API_BASE_ENV, endpoints.CLAUDE_AI_BASE_ENV, endpoints.TIME_SCALE_ENV):
+    for name in (endpoints.API_BASE_ENV, endpoints.CLAUDE_AI_BASE_ENV, endpoints.CONSOLE_BASE_ENV,
+                 endpoints.TIME_SCALE_ENV):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -29,6 +30,7 @@ class TestDefaults:
         assert endpoints.api_base() == "https://api.anthropic.com"
         assert endpoints.oauth_base() == "https://platform.claude.com"
         assert endpoints.claude_ai_base() == "https://claude.ai"
+        assert endpoints.console_base() == "https://platform.claude.com"
 
     def test_blank_means_unset(self, monkeypatch):
         monkeypatch.setenv(endpoints.API_BASE_ENV, "  ")
@@ -82,6 +84,14 @@ class TestValidation:
             endpoints.claude_ai_base()
         monkeypatch.setenv(endpoints.CLAUDE_AI_BASE_ENV, "http://127.0.0.1:1")
         assert endpoints.claude_ai_base() == "http://127.0.0.1:1"
+
+    def test_console_override_is_validated_too(self, monkeypatch):
+        # Console requests carry a Console session: never plain http off the machine.
+        monkeypatch.setenv(endpoints.CONSOLE_BASE_ENV, "http://console.example.com")
+        with pytest.raises(endpoints.EndpointOverrideError):
+            endpoints.validate_environment()
+        monkeypatch.setenv(endpoints.CONSOLE_BASE_ENV, "http://127.0.0.1:2/")
+        assert endpoints.console_base() == "http://127.0.0.1:2"
 
     def test_cli_refuses_before_doing_anything(self, tmp_path):
         env = dict(os.environ)

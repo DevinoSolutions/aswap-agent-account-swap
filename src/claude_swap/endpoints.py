@@ -11,6 +11,9 @@ variables replace them, for running aswap against a local stand-in server
 ``ASWAP_CLAUDE_AI_BASE_URL``
     Replaces ``https://claude.ai`` (the ``aswap billing`` web-session
     requests).
+``ASWAP_CONSOLE_BASE_URL``
+    Replaces ``https://platform.claude.com`` for the Claude Console's
+    web-session requests (``aswap console``).
 
 A value must be an ``https://`` URL, or an ``http://`` URL whose host is a
 loopback name (``localhost``, ``127.0.0.1``, ``::1``). These requests carry
@@ -36,11 +39,13 @@ import urllib.parse
 
 API_BASE_ENV = "ASWAP_API_BASE_URL"
 CLAUDE_AI_BASE_ENV = "ASWAP_CLAUDE_AI_BASE_URL"
+CONSOLE_BASE_ENV = "ASWAP_CONSOLE_BASE_URL"
 TIME_SCALE_ENV = "ASWAP_TIME_SCALE"
 
 DEFAULT_API_BASE = "https://api.anthropic.com"
 DEFAULT_OAUTH_BASE = "https://platform.claude.com"
 DEFAULT_CLAUDE_AI_BASE = "https://claude.ai"
+DEFAULT_CONSOLE_BASE = "https://platform.claude.com"
 
 _LOOPBACK_NAMES = frozenset({"localhost"})
 
@@ -102,10 +107,16 @@ def claude_ai_base() -> str:
     return _override(CLAUDE_AI_BASE_ENV) or DEFAULT_CLAUDE_AI_BASE
 
 
+def console_base() -> str:
+    """Base URL for Claude Console web requests (``platform.claude.com``)."""
+    return _override(CONSOLE_BASE_ENV) or DEFAULT_CONSOLE_BASE
+
+
 def validate_environment() -> None:
     """Raise :class:`EndpointOverrideError` if any override is unusable."""
     _override(API_BASE_ENV)
     _override(CLAUDE_AI_BASE_ENV)
+    _override(CONSOLE_BASE_ENV)
 
 
 def _api_is_loopback() -> bool:

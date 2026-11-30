@@ -99,6 +99,16 @@ class TestParsing:
         assert ib.pick_link([a, b], "B@example.com") == b
         assert ib.pick_link([a], "c@example.com") is None
 
+    def test_a_link_is_read_only_for_its_own_site(self):
+        # A Console mail and a claude.ai mail for the same account never mix.
+        web = _link("a@example.com")
+        console = web.replace("https://claude.ai/", "https://platform.claude.com/")
+        both = _html(web) + _html(console)
+        assert ib.text_links(both) == [web]
+        assert ib.text_links(both, ib.CONSOLE_HOST) == [console]
+        assert ib.message_links(_mail("a@example.com", console)) == []
+        assert ib.message_links(_mail("a@example.com", console), ib.CONSOLE_HOST) == [console]
+
 
 class TestImap:
     def test_finds_the_link_for_the_account(self):
@@ -110,6 +120,16 @@ class TestImap:
         with ib.Inbox(CONFIG, imap_factory=imap) as inbox:
             assert inbox.find_link("A@example.com", after_uid=1) == _link("a@example.com", "3" * 32)
         assert imap.logged_out
+
+    def test_a_console_sign_in_reads_the_console_link(self):
+        console = _link("a@example.com").replace("https://claude.ai/", "https://platform.claude.com/")
+        imap = FakeImap({
+            2: _mail("a@example.com", _link("a@example.com")),
+            3: _mail("a@example.com", console),
+        })
+        with ib.Inbox(CONFIG, imap_factory=imap) as inbox:
+            assert inbox.find_link("a@example.com", after_uid=1, host=ib.CONSOLE_HOST) == console
+            assert inbox.find_link("a@example.com", after_uid=1) == _link("a@example.com")
 
     def test_old_mail_is_never_used(self):
         imap = FakeImap({5: _mail("a@example.com", _link("a@example.com"))})
@@ -137,7 +157,7 @@ class FakeSource:
     def snapshot(self):
         return "snap"
 
-    def find_link(self, email, snap):
+    def find_link(self, email, snap, host="claude.ai"):
         assert snap == "snap"
         if self.fail:
             raise ib.InboxError("gone")
