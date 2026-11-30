@@ -1278,12 +1278,18 @@ _WALL_KINDS = {
 
 
 class _WallWatch:
-    """Counts consecutive sightings of one page wall."""
+    """Counts consecutive sightings of one page wall.
+
+    When a FunCaptcha is confirmed (seen ``ticks`` times in a row),
+    attempts to solve it via the upAPI captcha atom before raising
+    ``LoginWall``. Other wall types (phone, link) raise immediately.
+    """
 
     def __init__(self, ticks: int = _WALL_TICKS) -> None:
         self.kind = ""
         self.count = 0
         self.ticks = ticks
+        self._captcha_attempted = False
 
     async def check(self, tab) -> None:
         try:
@@ -1294,8 +1300,28 @@ class _WallWatch:
         self.count = self.count + 1 if seen and seen == self.kind else (1 if seen else 0)
         self.kind = seen
         if seen and self.count >= self.ticks:
+            if seen == "captcha" and not self._captcha_attempted:
+                self._captcha_attempted = True
+                solved = await _try_solve_captcha(tab)
+                if solved:
+                    self.kind = ""
+                    self.count = 0
+                    return
             kind, message = _WALL_KINDS[seen]
             raise LoginWall(kind, message)
+
+
+async def _try_solve_captcha(tab) -> bool:
+    """Attempt to solve a FunCaptcha via the upAPI atom. Returns True on success."""
+    try:
+        from claude_swap.captcha_solver import solve_funcaptcha_on_nd_tab
+        return await solve_funcaptcha_on_nd_tab(tab, out=print)
+    except ImportError:
+        print("  captcha solver not available (playwright not installed)")
+        return False
+    except Exception as e:
+        print(f"  captcha solver error: {type(e).__name__}: {e}")
+        return False
 
 
 def _stop_prefill(task) -> None:
