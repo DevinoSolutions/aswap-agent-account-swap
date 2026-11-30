@@ -2148,9 +2148,11 @@ def main() -> None:
         if console_flag:
             acct = next((a for a in login_argv if not a.startswith("-")), None)
             if acct:
-                from claude_swap.console import console_command
+                from claude_swap.console import _login as console_login, _switcher as console_switcher
+                import argparse as _ap
 
-                console_command(["login", acct, "--auto"])
+                _cargs = _ap.Namespace(account=acct, auto=True, chrome=None, timeout=120, debug=False)
+                console_login(console_switcher(False), _cargs)
         return
     if argv and argv[0] == "open":
         from claude_swap.open_browser import open_command
