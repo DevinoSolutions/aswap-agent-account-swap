@@ -225,7 +225,7 @@ class TestKeyFile:
         cs.write_key_file(out, "sk-ant-api03-SECRET-wxyz")
         assert out.read_text() == "sk-ant-api03-SECRET-wxyz"
         assert restricted == [out]
-        with pytest.raises(FileExistsError):
+        with pytest.raises(cs.ConsoleError, match="never overwritten"):
             cs.write_key_file(out, "other")
         assert out.read_text() == "sk-ant-api03-SECRET-wxyz"
 
@@ -367,3 +367,102 @@ class TestStatus:
         with pytest.raises(cs.ConsoleError, match="never overwritten"):
             cs._create_key(_sw(tmp_path), args)
         assert out.read_text() == "keep"
+
+
+API_ORGS = [{"uuid": API_ORG, "name": "amin's Individual Org", "capabilities": ["api"]}]
+
+
+class TestReviewFixes:
+    """Each pins one finding of the independent review (2026-11-30)."""
+
+    def _create_args(self, out, **kw):
+        base = dict(account="7", out=str(out), name="orf-test", org=API_ORG, no_login=True, chrome=None)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def test_an_unwritable_out_path_fails_before_any_key_is_made(self, tmp_path, monkeypatch):
+        made = []
+        monkeypatch.setattr(cs, "_session_for", lambda sw, email, args: ("console-sk", API_ORGS))
+        monkeypatch.setattr(cs, "create_key", lambda *a, **k: made.append(1))
+        with pytest.raises(cs.ConsoleError, match="cannot create"):
+            cs._create_key(_sw(tmp_path), self._create_args(tmp_path / "missing" / "k.txt"))
+        assert made == [], "no key may exist when its file cannot be written"
+
+    def test_a_failed_create_removes_the_reserved_file(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cs, "_restrict_to_user", lambda path: None)
+        monkeypatch.setattr(cs, "_session_for", lambda sw, email, args: ("console-sk", API_ORGS))
+
+        def refuse(*a, **k):
+            raise cs.KeyRefused("the Console refused the key (400)")
+
+        monkeypatch.setattr(cs, "create_key", refuse)
+        out = tmp_path / "k.txt"
+        with pytest.raises(cs.KeyRefused):
+            cs._create_key(_sw(tmp_path), self._create_args(out))
+        assert not out.exists()
+
+    def test_create_with_org_needs_no_claude_ai_session_and_never_shows_the_key(
+            self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(cs, "_restrict_to_user", lambda path: None)
+        monkeypatch.setattr(cs, "_session_for", lambda sw, email, args: ("console-sk", API_ORGS))
+        monkeypatch.setattr(cs, "create_key", lambda *a, **k: {
+            "id": "apikey_9", "raw_key": "sk-ant-api03-SECRET-wxyz", "expires_at": None})
+        monkeypatch.setattr(cs, "fetch_credit_link", lambda *a, **k: pytest.fail("not needed with --org"))
+        out = tmp_path / "k.txt"
+        cs._create_key(_sw(tmp_path, web_key=None), self._create_args(out))
+        printed = capsys.readouterr()
+        assert "wxyz" in printed.out and "SECRET" not in printed.out + printed.err
+        assert out.read_text() == "sk-ant-api03-SECRET-wxyz"
+
+    def test_revoke_refuses_a_name_two_keys_share(self, tmp_path, monkeypatch):
+        seen: list = []
+        dup = dict(KEYS["data"][0], name="dup")
+        _serve(monkeypatch, {"include_archived=false": (200, {"data": [
+            dict(dup, id="apikey_a"), dict(dup, id="apikey_b", partial_key_hint="sk-ant-api03-x...zzAA")]})}, seen)
+        monkeypatch.setattr(cs, "_session_for", lambda sw, email, args: ("console-sk", API_ORGS))
+        args = SimpleNamespace(account="7", key="dup", org=None, yes=True, no_login=True, chrome=None)
+        with pytest.raises(cs.ConsoleError, match="several keys.*apikey_a.*apikey_b"):
+            cs._revoke_key(_sw(tmp_path), args)
+        assert all(s["body"] is None for s in seen), "nothing may be deleted"
+
+    def test_revoke_without_yes_only_says_what_it_would_delete(self, tmp_path, monkeypatch, capsys):
+        seen: list = []
+        _serve(monkeypatch, {"include_archived=false": (200, KEYS)}, seen)
+        monkeypatch.setattr(cs, "_session_for", lambda sw, email, args: ("console-sk", API_ORGS))
+        args = SimpleNamespace(account="7", key="proxy-ai-credit", org=None, yes=False, no_login=True, chrome=None)
+        cs._revoke_key(_sw(tmp_path), args)
+        assert "would delete key proxy-ai-credit" in capsys.readouterr().out
+        assert all(s["body"] is None for s in seen)
+
+    def test_status_stops_signing_in_after_a_human_check(self, tmp_path, monkeypatch):
+        calls = []
+
+        def fake_read(sw, num, email, org, *, console, auto_login, chrome=None, out=print, walls=None):
+            if console:
+                calls.append(auto_login)
+                if walls is not None and len(calls) == 1:
+                    walls.append(bs.WALL_CAPTCHA)
+            return cs.AccountConsole(number=num, email=email)
+
+        monkeypatch.setattr(cs, "_read_account", fake_read)
+        monkeypatch.setattr(cs, "_accounts", lambda sw, wanted: [(n, f"{n}@x.com", "o") for n in ("1", "2", "3")])
+        monkeypatch.setattr(cs.time, "sleep", lambda s: None)
+        args = SimpleNamespace(accounts=["1", "2", "3"], no_login=False, json=True, chrome=None)
+        cs._status(_sw(tmp_path), args)
+        assert calls == [True, False, False]
+
+    @pytest.mark.parametrize("answer", [(500, "{}"), (404, "{}"), (200, "[]")])
+    def test_an_unread_console_email_never_passes_as_the_right_account(self, monkeypatch, answer):
+        _serve(monkeypatch, {"/api/account": answer}, [])
+        assert cs.fetch_console_email("console-sk") == ""
+
+    def test_a_404_at_the_cli_is_an_error_line_not_a_traceback(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(cs, "_switcher", lambda debug: _sw(tmp_path))
+
+        def gone(sw, args):
+            raise FileNotFoundError("/api/console/organizations/x/api_keys")
+
+        monkeypatch.setattr(cs, "_status", gone)
+        with pytest.raises(SystemExit):
+            cs.console_command(["status"])
+        assert "not found" in capsys.readouterr().err

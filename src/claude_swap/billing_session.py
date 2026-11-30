@@ -296,24 +296,31 @@ def _http_get(
     return status, body
 
 
-def _request(
-    path: str, session_key: str, timeout: float = 40.0, *, post: dict | None = None
-) -> object:
-    """GET ``path`` with the claude.ai session, or POST ``post`` as JSON."""
+def request_headers(session_key: str, *, posted: bool = False) -> dict[str, str]:
+    """The headers ``_request`` sends to claude.ai (a dry run shows them with the key redacted)."""
     base = endpoints.claude_ai_base()
     headers = {
         "Cookie": f"sessionKey={session_key}",
         "User-Agent": _UA,
         "Accept": "application/json",
         "Origin": base,
-        "Referer": base + "/settings/billing",
+        "Referer": base + ("/settings/usage" if posted else "/settings/billing"),
         "anthropic-client-platform": "web_claude_ai",
     }
+    if posted:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def _request(
+    path: str, session_key: str, timeout: float = 40.0, *, post: dict | None = None
+) -> object:
+    """GET ``path`` with the claude.ai session, or POST ``post`` as JSON."""
+    base = endpoints.claude_ai_base()
+    headers = request_headers(session_key, posted=post is not None)
     if post is None:
         status, body = _http_get(base + path, headers, timeout)
     else:
-        headers["Content-Type"] = "application/json"
-        headers["Referer"] = base + "/settings/usage"
         status, body = _http_get(base + path, headers, timeout, json.dumps(post))
     return parse_response(status, body, path, posted=post is not None)
 

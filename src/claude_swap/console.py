@@ -31,6 +31,7 @@ its last four characters and a short hash.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -60,6 +61,14 @@ _KEY_UPDATE = "/api/console/organizations/{org}/workspaces/{ws}/api_keys/{key}"
 
 class ConsoleError(bs.BillingSessionError):
     """A Console request or sign-in could not be done."""
+
+
+class KeyRefused(ConsoleError):
+    """The Console answered the key request with an error: no key was made."""
+
+
+class KeyMayExist(ConsoleError):
+    """The key request was sent but its answer was lost: a key may exist without its secret."""
 
 
 def console_site() -> bs.Site:
@@ -304,12 +313,18 @@ def fetch_console_orgs(session_key: str) -> list[dict]:
     return [o for o in data if isinstance(o, dict)] if isinstance(data, list) else []
 
 
-def fetch_console_email(session_key: str) -> str | None:
+def fetch_console_email(session_key: str) -> str:
+    """The signed-in Console account's email; "" when it cannot be read.
+
+    Never ``None``: the sign-in treats ``None`` as "no way to tell" and accepts
+    the session, and the Console has no org id to check instead, so an unread
+    email must keep the sign-in waiting rather than store another account.
+    """
     try:
         data = _request("/api/account", session_key)
     except (bs.BillingSessionError, FileNotFoundError):
-        return None
-    return _str(data.get("email_address")) if isinstance(data, dict) else None
+        return ""
+    return (_str(data.get("email_address")) or "") if isinstance(data, dict) else ""
 
 
 def api_orgs(orgs: list[dict]) -> list[dict]:
@@ -371,9 +386,16 @@ _CLICK_TARGET_JS = (
     "   if (r.width > 0 && r.height > 0 && !e.disabled) return [r.x + r.width / 2, r.y + r.height / 2]; }"
     " return null; })"
 )
+# hCaptcha's challenge frame is always on the page, hidden: like the sign-in's
+# check, only a frame of real size whose every parent is shown counts.
 _CHALLENGE_JS = (
-    "[...document.querySelectorAll('iframe')].some(f => /hcaptcha.*frame=challenge/i.test(f.src || '')"
-    " && f.getBoundingClientRect().width > 100 && getComputedStyle(f).visibility !== 'hidden')"
+    "(() => { const shown = f => { const r = f.getBoundingClientRect();"
+    " if (r.width < 100 || r.height < 100) return false;"
+    " for (let e = f; e; e = e.parentElement) { const s = getComputedStyle(e);"
+    "   if (s.visibility === 'hidden' || s.display === 'none' || s.opacity === '0') return false; }"
+    " return true; };"
+    " return [...document.querySelectorAll('iframe')]"
+    ".filter(f => /hcaptcha\\.com.*frame=challenge/i.test(f.src || '')).some(shown); })()"
 )
 _ORG_IN_PATH = re.compile(r"/organizations/([0-9a-f-]{36})/")
 
@@ -474,9 +496,7 @@ def _is_create_request(method: str, url: str) -> bool:
 
 async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str, other_orgs: set[str],
                          name: str, chrome: str | None, timeout_s: float) -> dict:
-    import asyncio
     import base64
-    import contextlib
     import urllib.parse
 
     import nodriver
@@ -545,8 +565,9 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
         await _nd_click(tab, "button", "Create key", 45)
         if org_uuid not in seen_orgs or seen_orgs & other_orgs:
             raise ConsoleError(
-                "the Console opened on another organization; switch it to "
-                f"{org_uuid} in the Console once, then run this again"
+                f"the Console page opened on another organization than {org_uuid}; nothing was "
+                "created (pick that org once in the Console in aswap's Console browser profile, "
+                f"{profile}, then run this again)"
             )
         # The name input is the dialog's only field with a placeholder ("my-dev-key"); it has
         # no type attribute, and the other inputs are the pickers' 1px hidden combobox inputs.
@@ -554,33 +575,53 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
         await _nd_click(tab, "[role=dialog] button", "Continue with an API key", 15)
         await _nd_fill(tab, name_field, name)
         await _nd_click(tab, "[role=dialog] button[type=submit]", "Create key", 15)
-        deadline = time.monotonic() + timeout_s
-        challenge = 0
-        while not post.get("done"):
-            if time.monotonic() > deadline:
-                raise ConsoleError(f"the Console did not answer the key request within {int(timeout_s)}s")
-            shown = await tab.evaluate(f"String({_CHALLENGE_JS})")
-            challenge = challenge + 1 if shown == "true" else 0
-            if challenge >= 3:
-                raise bs.LoginWall(bs.WALL_CAPTCHA, "the Console is asking for a human check (captcha)")
-            await asyncio.sleep(0.5)
-        status = post.get("status") or 0
-        body = post.get("body")
-        if body is None:
-            raise ConsoleError(
-                f"the Console answered the key request (HTTP {status or '?'}) but its answer could "
-                f"not be read; a key named {name!r} may exist without its secret: delete it with "
+        try:
+            return await _await_created(tab, post, org_uuid, name, timeout_s)
+        except (KeyRefused, KeyMayExist):
+            raise
+        except (bs.BillingSessionError, ValueError) as e:
+            raise KeyMayExist(
+                f"{e}; the key request was already sent, so a key named {name!r} may exist "
+                f"without its secret: check aswap console status and delete it with "
                 f"aswap console revoke-key"
-            )
-        if status >= 400:
-            code = bs.error_code(body)
-            raise ConsoleError(f"the Console refused the key ({post.get('status')}{', ' + code if code else ''})")
-        made = parse_created_key(json.loads(body))
-        if org_uuid not in post.get("url", ""):
-            made["wrongOrg"] = True
-        return made
+            ) from e
     finally:
         await bs._nd_stop(browser)
+
+
+async def _await_created(tab, post: dict, org_uuid: str, name: str, timeout_s: float) -> dict:
+    """Wait for the Console's answer to the submitted Create key dialog."""
+    import asyncio
+
+    deadline = time.monotonic() + timeout_s
+    challenge = 0
+    while not post.get("done"):
+        if time.monotonic() > deadline:
+            raise ConsoleError(f"the Console did not answer the key request within {int(timeout_s)}s")
+        shown = await tab.evaluate(f"JSON.stringify({_CHALLENGE_JS})")
+        challenge = challenge + 1 if shown == "true" else 0
+        if challenge >= 6:
+            raise ConsoleError("the Console asked for a human check (captcha) on the key request")
+        await asyncio.sleep(0.5)
+    status = post.get("status") or 0
+    body = post.get("body")
+    if body is None:
+        raise KeyMayExist(
+            f"the Console answered the key request (HTTP {status or '?'}) but its answer could "
+            f"not be read; a key named {name!r} may exist without its secret: delete it with "
+            f"aswap console revoke-key"
+        )
+    if status >= 400:
+        code = bs.error_code(body)
+        raise KeyRefused(f"the Console refused the key ({status}{', ' + code if code else ''})")
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        raise ConsoleError(f"the Console's key answer was not JSON (HTTP {status})") from None
+    made = parse_created_key(answer)
+    if org_uuid not in post.get("url", ""):
+        made["wrongOrg"] = True
+    return made
 
 
 def create_key(root: Path, email: str, session_key: str, org_uuid: str, name: str, *,
@@ -676,7 +717,12 @@ def _claude_session(sw, email: str, org: str) -> str | None:
 
 
 def _read_account(sw, num: str, email: str, org: str, *, console: bool, auto_login: bool,
-                  chrome=None, out=print) -> AccountConsole:
+                  chrome=None, out=print, walls: list[str] | None = None) -> AccountConsole:
+    """One account's claude.ai credit link and, with ``console``, its Console orgs.
+
+    A sign-in wall's kind is added to ``walls`` so a run over many accounts
+    can stop signing in after one that says something about this machine.
+    """
     acct = AccountConsole(number=str(num), email=email)
     key = _claude_session(sw, email, org)
     if key and org:
@@ -684,19 +730,26 @@ def _read_account(sw, num: str, email: str, org: str, *, console: bool, auto_log
             mine = [o for o in bs.fetch_organizations(key) if o.get("uuid") == org]
             acct.plan = plan_name(mine[0] if mine else None)
             acct.credit = fetch_credit_link(key, org)
+        except bs.SessionExpired:
+            acct.credit_error = f"claude.ai session expired (aswap login {num} --auto)"
         except (bs.BillingSessionError, FileNotFoundError) as e:
             acct.credit_error = str(e) if not isinstance(e, FileNotFoundError) else "not found"
     else:
-        acct.credit_error = "no claude.ai session (aswap login N --auto)"
+        acct.credit_error = f"no claude.ai session (aswap login {num} --auto)"
     if not console:
         return acct
     try:
         ckey, orgs = _console_orgs(sw.backup_dir, email, auto_login=auto_login, chrome=chrome, out=out)
     except bs.LoginWall as e:
+        if walls is not None:
+            walls.append(e.kind)
         acct.console = f"sign-in stopped: {e.kind}: {e}"
         return acct
-    except bs.BillingSessionError as e:
-        acct.console = str(e)
+    except bs.SessionExpired:
+        acct.console = f"Console session expired (aswap console login {num} --auto)"
+        return acct
+    except (bs.BillingSessionError, FileNotFoundError) as e:
+        acct.console = str(e) if not isinstance(e, FileNotFoundError) else "not found"
         return acct
     if ckey is None:
         acct.console = orgs
@@ -707,8 +760,12 @@ def _read_account(sw, num: str, email: str, org: str, *, console: bool, auto_log
         return acct
     try:
         acct.orgs = [read_org(ckey, o) for o in found]
-    except bs.BillingSessionError as e:
-        acct.console = str(e)
+    except bs.SessionExpired:
+        session_store(sw.backup_dir).mark(_identity(email), "expired")
+        acct.console = f"Console session expired (aswap console login {num} --auto)"
+        return acct
+    except (bs.BillingSessionError, FileNotFoundError) as e:
+        acct.console = str(e) if not isinstance(e, FileNotFoundError) else "not found"
         return acct
     acct.console = "ok"
     return acct
@@ -784,6 +841,8 @@ def _status(sw, args) -> None:
     rows = []
     named = bool(args.accounts)
     logins = 0
+    walls: list[str] = []
+    no_login = args.no_login
     for num, email, org in _accounts(sw, args.accounts):
         has_console = session_store(sw.backup_dir).get(_identity(email)) is not None
         acct = _read_account(sw, num, email, org, console=False, auto_login=False)
@@ -792,12 +851,18 @@ def _status(sw, args) -> None:
         # never mails a sign-in link to an account with nothing to read.
         read_console = named or has_console or (acct.credit is not None and acct.credit.status == "linked")
         if read_console:
-            if logins and not has_console and not args.no_login:
+            if logins and not has_console and not no_login:
                 time.sleep(LOGIN_PACE_S)
             acct = _read_account(sw, num, email, org, console=True,
-                                 auto_login=not args.no_login, chrome=args.chrome,
-                                 out=(lambda m: None) if args.json else print)
+                                 auto_login=not no_login, chrome=args.chrome,
+                                 out=(lambda m: None) if args.json else print, walls=walls)
             logins += 0 if has_console else 1
+            if not no_login and bs.WALL_STOPS_RUN.intersection(walls):
+                # A captcha or browser check is about this machine, not the
+                # account: the next sign-ins would only walk into it again.
+                no_login = True
+                if not args.json:
+                    error("  Console sign-ins stopped for this run (a human check appeared)")
         rows.append(acct)
         if not args.json:
             _print_account(acct)
@@ -829,25 +894,61 @@ def _restrict_to_user(path: Path) -> None:
     if os.name != "nt":
         os.chmod(path, 0o600)
         return
-    user = os.environ.get("USERNAME")
-    if not user:
-        raise ConsoleError("cannot restrict the key file: USERNAME is not set")
+    sid = _user_sid()
     done = subprocess.run(
-        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
         capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if done.returncode != 0:
         raise ConsoleError(f"cannot restrict the key file (icacls exit {done.returncode})")
 
 
-def write_key_file(path: Path, raw_key: str) -> None:
-    """Create ``path`` (never overwrite), user-only, holding the key alone."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def _user_sid() -> str:
+    """The current Windows user's SID (an ACL by SID, not by a name from the environment)."""
+    done = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    sid = done.stdout.strip().rsplit(",", 1)[-1].strip().strip('"') if done.returncode == 0 else ""
+    if not re.fullmatch(r"S-1-[0-9-]+", sid):
+        raise ConsoleError("cannot restrict the key file: the user's SID could not be read")
+    return sid
+
+
+def reserve_key_file(path: Path) -> int:
+    """Create ``path`` empty (never overwrite) with user-only access; returns its descriptor.
+
+    Done before the key exists, so a path that cannot be written fails while
+    there is still nothing to lose.
+    """
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise ConsoleError(f"{path} exists; give a new --out file (a key file is never overwritten)") from None
+    except OSError as e:
+        raise ConsoleError(f"cannot create {path}: {e.strerror or e}") from None
     try:
         _restrict_to_user(Path(path))
-        os.write(fd, raw_key.encode("utf-8"))
+    except BaseException:
+        os.close(fd)
+        Path(path).unlink(missing_ok=True)
+        raise
+    return fd
+
+
+def fill_key_file(fd: int, raw_key: str) -> None:
+    """Write the key into a reserved file and close it."""
+    try:
+        data = raw_key.encode("utf-8")
+        while data:
+            data = data[os.write(fd, data):]
     finally:
         os.close(fd)
+
+
+def write_key_file(path: Path, raw_key: str) -> None:
+    """Create ``path`` (never overwrite), user-only, holding the key alone."""
+    fill_key_file(reserve_key_file(path), raw_key)
 
 
 def key_fingerprint(raw_key: str) -> str:
@@ -869,15 +970,27 @@ def _create_key(sw, args) -> None:
     if out.exists():
         raise ConsoleError(f"{out} exists; give a new --out file (a key file is never overwritten)")
     key, orgs = _session_for(sw, email, args)
-    cl_key = _claude_session(sw, email, org)
-    credit = fetch_credit_link(cl_key, org) if cl_key and org else None
+    credit = None
+    if not args.org:
+        # Only to pick the default org: the credit-linked one. Without it, the
+        # only Console org (or --org) is used instead.
+        cl_key = _claude_session(sw, email, org)
+        if cl_key and org:
+            with contextlib.suppress(bs.BillingSessionError, FileNotFoundError):
+                credit = fetch_credit_link(cl_key, org)
     target = _pick_org(orgs, args.org, credit)
     others = {o["uuid"] for o in api_orgs(orgs)} - {target["uuid"]}
-    made = create_key(sw.backup_dir, email, key, target["uuid"], args.name,
-                      other_orgs=others, chrome=args.chrome)
+    fd = reserve_key_file(out)
+    try:
+        made = create_key(sw.backup_dir, email, key, target["uuid"], args.name,
+                          other_orgs=others, chrome=args.chrome)
+    except BaseException:
+        os.close(fd)
+        out.unlink(missing_ok=True)
+        raise
     raw = made.pop("raw_key")
     try:
-        write_key_file(out, raw)
+        fill_key_file(fd, raw)
     except BaseException:
         # The key exists in the Console but could not be saved: say which, so
         # it can be deleted, and never show it.
@@ -888,23 +1001,31 @@ def _create_key(sw, args) -> None:
     expires = _utc(_str(made.get("expires_at"))) if made.get("expires_at") else "never"
     print(f"     id {made.get('id')}  last4 {raw[-4:]}  sha8 {key_fingerprint(raw)}  expires {expires}  -> {out}")
     if made.get("wrongOrg"):
-        error(f"Warning: the Console put it in another org than {target['uuid']}: check it, or revoke it")
+        error(f"Error: the Console put it in another org than {target['uuid']}: check it, or revoke it")
+        sys.exit(1)
 
 
 def _revoke_key(sw, args) -> None:
     num, email, _org = sw.resolve_account(args.account)
     key, orgs = _session_for(sw, email, args)
-    for o in ([o for o in api_orgs(orgs) if not args.org or o["uuid"].startswith(args.org)]):
-        for k in parse_keys(_request(_KEYS.format(org=o["uuid"]), key)):
-            if args.key in (k.id, k.name):
-                if not args.yes:
-                    print(f"  {num}: {email}  would delete key {k.name} …{k.last4} ({k.id}) "
-                          f"in {o.get('name')}; add --yes to delete it")
-                    return
-                archive_key(key, o["uuid"], k.id, k.workspace_id or "default")
-                print(accent(f"  {num}: {email}  deleted key {k.name} …{k.last4} ({k.id})"))
-                return
-    raise ConsoleError(f"no active key {args.key} in {email}'s Console orgs")
+    hits = [
+        (o, k)
+        for o in api_orgs(orgs) if not args.org or o["uuid"].startswith(args.org)
+        for k in parse_keys(_request(_KEYS.format(org=o["uuid"]), key))
+        if args.key in (k.id, k.name)
+    ]
+    if not hits:
+        raise ConsoleError(f"no active key {args.key} in {email}'s Console orgs")
+    if len(hits) > 1:
+        ids = ", ".join(f"{k.id} (…{k.last4}, {o.get('name')})" for o, k in hits)
+        raise ConsoleError(f"several keys are named {args.key}: {ids}; give the key id instead")
+    o, k = hits[0]
+    if not args.yes:
+        print(f"  {num}: {email}  would delete key {k.name} …{k.last4} ({k.id}) "
+              f"in {o.get('name')}; add --yes to delete it")
+        return
+    archive_key(key, o["uuid"], k.id, k.workspace_id or "default")
+    print(accent(f"  {num}: {email}  deleted key {k.name} …{k.last4} ({k.id})"))
 
 
 def _link_credit(sw, args) -> None:
@@ -912,7 +1033,10 @@ def _link_credit(sw, args) -> None:
     key = _claude_session(sw, email, org)
     if not key or not org:
         raise ConsoleError(f"no claude.ai session for {email}: aswap login {num} --auto")
-    state = fetch_credit_link(key, org, candidates=True)
+    try:
+        state = fetch_credit_link(key, org, candidates=True)
+    except bs.SessionExpired:
+        raise ConsoleError(f"claude.ai session expired: aswap login {num} --auto") from None
     if state.status == "linked":
         raise ConsoleError(f"{email}'s credit is already linked to {state.console_org_name} (a link is permanent)")
     if state.status != "eligible":
@@ -928,14 +1052,16 @@ def _link_credit(sw, args) -> None:
     print(f"  {num}: {email}  link the monthly API credit to {accent(pick[0]['name'] or args.org)} ({args.org})")
     print(dimmed("     PERMANENT: claude.ai never lets this plan link another org."))
     print(f"     POST {endpoints.claude_ai_base()}{path}")
-    print("     headers: Cookie: sessionKey=<redacted>, Content-Type: application/json, "
-          f"Origin: {endpoints.claude_ai_base()}")
+    shown = bs.request_headers("<redacted>", posted=True)
+    print("     headers: " + ", ".join(f"{k}: {v}" for k, v in shown.items()))
     print(f"     body: {json.dumps(body)}")
     if not args.yes:
         print(dimmed("     dry run: nothing sent; add --yes to link it"))
         return
     try:
         result = bs._request(path, key, post=body)
+    except bs.SessionExpired:
+        raise ConsoleError(f"claude.ai session expired: aswap login {num} --auto") from None
     except bs.BillingSessionError as e:
         raise ConsoleError(
             f"claude.ai refused the link ({e}); the Billing page adds a browser check "
@@ -1009,6 +1135,9 @@ def console_command(argv: list[str]) -> None:
         sys.exit(1)
     except bs.BillingSessionError as e:
         error(f"Error: {e}")
+        sys.exit(1)
+    except FileNotFoundError as e:
+        error(f"Error: not found: {e}")
         sys.exit(1)
     except Exception as e:  # noqa: BLE001 - CLI boundary
         from claude_swap.exceptions import ClaudeSwitchError
