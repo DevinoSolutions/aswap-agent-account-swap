@@ -28,15 +28,8 @@ _log = logging.getLogger("aswap.captcha")
 
 CAPTCHA_MARKERS = ("arkoselabs", "funcaptcha", "data-arkose")
 
-_VLM_URL = os.environ.get(
-    "CAPTCHA_VLM_URL",
-    "https://proxyai.devino.ca/v1/chat/completions",
-)
-_VLM_KEY = os.environ.get("CAPTCHA_VLM_KEY", os.environ.get("PROXY_API_KEY", ""))
-_VLM_MODEL = os.environ.get(
-    "CAPTCHA_VLM_MODEL",
-    "kilo/nvidia/nemotron-3.5-super-vl:free",
-)
+_UPAPI_BASE = os.environ.get("UPAPI_API_BASE", "https://api.upapi.io")
+_UPAPI_KEY = os.environ.get("UPAPI_API_KEY", "")
 
 _IFRAME_SELECTORS = [
     'iframe[src*="arkoselabs"]',
@@ -73,79 +66,41 @@ def _png_dimensions(data: bytes) -> tuple[int, int]:
     return 0, 0
 
 
-def _build_prompt(instruction: str, w: int, h: int) -> str:
-    """Build the VLM prompt for a FunCaptcha challenge (mirrors _captcha.py)."""
-    size = f"Image is {w}x{h}px. " if w > 0 and h > 0 else ""
-    if instruction and "arrow" in instruction.lower():
-        return (
-            f'FunCaptcha ROTATION. Instruction: "{instruction}"\n'
-            f"Compare shadow to target. Match → action=submit, "
-            f"no match → action=right_arrow.\n"
-            f'Return JSON: {{"action": "submit" or "right_arrow", '
-            f'"reasoning": "brief"}}'
-        )
-    if instruction:
-        return (
-            f'FunCaptcha challenge. Instruction: "{instruction}"\n'
-            f"{size}Click the CENTER of the correct image.\n"
-            f'Return JSON: {{"click_x": <int>, "click_y": <int>, '
-            f'"reasoning": "brief"}}'
-        )
-    return (
-        f"FunCaptcha CAPTCHA. {size}"
-        f'Return JSON: {{"click_x": <int>, "click_y": <int>, '
-        f'"reasoning": "brief"}}'
-    )
+def _call_atom(image_b64: str, instruction: str, w: int, h: int) -> dict:
+    """Call captcha-solve.post via the upAPI public gateway.
 
-
-def _call_vlm(image_b64: str, instruction: str, w: int, h: int) -> dict:
-    """Call the proxy VLM with a FunCaptcha screenshot."""
-    if not _VLM_KEY:
-        raise RuntimeError("no VLM key (CAPTCHA_VLM_KEY or PROXY_API_KEY)")
-    prompt = _build_prompt(instruction, w, h)
+    Same pattern as lead-gen's upapi.ts callUpapi(): POST to
+    api.upapi.io/<slug> with x-api-key. The atom runs the VLM
+    chain in upAPI _captcha.py — aswap never duplicates it.
+    """
+    if not _UPAPI_KEY:
+        raise RuntimeError("UPAPI_API_KEY not set")
+    url = f"{_UPAPI_BASE.rstrip('/')}/captcha-solve.post"
     payload = json.dumps({
-        "model": _VLM_MODEL,
-        "max_tokens": 100,
-        "temperature": 0.0,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {
-                    "url": f"data:image/png;base64,{image_b64}",
-                }},
-            ],
-        }],
+        "type": "funcaptcha_vlm",
+        "imageBase64": image_b64,
+        "instruction": instruction,
+        "imgWidth": w,
+        "imgHeight": h,
     }).encode()
     req = urllib.request.Request(
-        _VLM_URL,
+        url,
         data=payload,
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {_VLM_KEY}",
+            "x-api-key": _UPAPI_KEY,
             "User-Agent": "aswap-captcha/1",
         },
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
-            body = json.loads(resp.read())
+            return json.loads(resp.read())
     except urllib.error.HTTPError as e:
-        err = e.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"VLM {e.code}: {err}") from None
+        body = e.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"captcha atom {e.code}: {body}") from None
     except urllib.error.URLError as e:
-        raise RuntimeError(f"VLM unreachable: {e.reason}") from None
-
-    text = (body.get("choices", [{}])[0]
-            .get("message", {}).get("content", "")).strip()
-    if not text:
-        raise RuntimeError("VLM returned empty response")
-    # Extract JSON from the response
-    import re
-    m = re.search(r"\{[^{}]*\}", text)
-    if not m:
-        raise RuntimeError(f"VLM returned no JSON: {text[:100]}")
-    return json.loads(m.group())
+        raise RuntimeError(f"captcha atom unreachable: {e.reason}") from None
 
 
 async def solve_funcaptcha_on_nd_tab(
@@ -253,14 +208,14 @@ async def _solve_loop(
         )
 
         try:
-            result = await asyncio.to_thread(_call_vlm, img_b64, instruction, w, h)
+            result = await asyncio.to_thread(_call_atom, img_b64, instruction, w, h)
         except RuntimeError as e:
             _log.warning("captcha atom failed: %s", e)
             await pw_page.wait_for_timeout(2000)
             continue
 
-        click_x = result.get("click_x")
-        click_y = result.get("click_y")
+        click_x = result.get("clickX")
+        click_y = result.get("clickY")
         action = result.get("action")
 
         if action in ("submit", "right_arrow", "left_arrow"):
