@@ -71,7 +71,7 @@ def _cdp_set_cookie(
     info = json.loads(conn.getresponse().read())
     ws_url = info["webSocketDebuggerUrl"]
 
-    import websocket  # aswap already depends on websocket-client
+    import websocket
 
     ws = websocket.create_connection(ws_url, timeout=10)
     msg = {
@@ -195,7 +195,6 @@ def open_command(argv: list[str]) -> None:
     console_session_key = None
     if args.console:
         from claude_swap.console import session_store as console_session_store
-        from claude_swap import endpoints
         console_store = console_session_store(root)
         console_row = console_store.get((email, ""))
         if not console_row or not session_usable(console_row):
@@ -226,7 +225,6 @@ def open_command(argv: list[str]) -> None:
         _cdp_set_cookie(port, "sessionKey", session_key, ".claude.ai")
 
         if console_session_key:
-            from claude_swap import endpoints
             _cdp_set_cookie(port, "sessionKey", console_session_key, ".platform.claude.com")
 
         target_url = _CLAUDE_AI
@@ -236,6 +234,7 @@ def open_command(argv: list[str]) -> None:
         _cdp_navigate(port, target_url)
 
         if console_session_key:
+            from claude_swap import endpoints
             console_base = endpoints.console_base()
             import websocket
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
