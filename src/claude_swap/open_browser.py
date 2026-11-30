@@ -119,20 +119,14 @@ def _cdp_navigate(port: int, url: str) -> None:
 
 
 def _weekly_pct(sw: Any, account_num: str, email: str, org_uuid: str) -> float | None:
-    """Read the 7-day usage percentage from the cached usage store."""
+    """Read the 7-day usage percentage from the usage store (same source as ``aswap list``)."""
     try:
-        store = sw._usage_store
-        rows = store._read_rows()
-        row = rows.get(account_num)
-        if not isinstance(row, dict):
+        identities = {account_num: (email, org_uuid)}
+        entries = sw._usage_store.entries(identities)
+        entry = entries.get(account_num)
+        if entry is None or entry.last_good is None:
             return None
-        identity = row.get("identity")
-        if identity != [email, org_uuid]:
-            return None
-        last_good = row.get("lastGood")
-        if not isinstance(last_good, dict):
-            return None
-        seven_day = last_good.get("seven_day")
+        seven_day = entry.last_good.get("seven_day")
         if not isinstance(seven_day, dict):
             return None
         pct = seven_day.get("pct")
