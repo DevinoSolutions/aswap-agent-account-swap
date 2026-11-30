@@ -1,0 +1,784 @@
+"""``aswap console``: API credits and keys, read and made without the Console UI.
+
+Two sides, each read with the session aswap keeps for it:
+
+- **claude.ai** (the stored claude.ai session, ``billing_sessions.json``):
+  the plan's monthly API credit. A Max, Ultra or Team plan links one Claude
+  Console organization (permanently) and the credit is granted there each
+  billing cycle. Settings > Billing reads it from
+  ``/api/quirky-lollipop/link-state`` (observed 2026-11-30): eligible or not
+  and why, the linked org, the monthly amount and the next grant.
+- **the Claude Console** (``platform.claude.com``, a Console session of its
+  own, ``console_sessions.json``): what the org actually holds. A claude.ai
+  session is refused on every Console org (403 ``permission_error``,
+  measured 2026-11-30), so ``aswap console login N --auto`` signs in to the
+  Console the way ``aswap login N --auto`` signs in to claude.ai: the email
+  is entered, the magic link is read from the login mailboxes and opened in
+  aswap's own browser, and the session is stored. Credit grants (name,
+  remaining, granted, expiry), claimable offers, payment methods, auto-reload
+  and API keys come from the endpoints the Console's own pages call.
+
+Every endpoint here was taken from the real pages (their requests, or the
+client code that builds them), never guessed. Nothing here buys, adds a
+card, or turns auto-reload on: the only writes are creating an API key,
+archiving (deleting) one, and linking the credit, each on request.
+
+Session keys and API keys are never printed or logged: a new key goes only
+to the ``--out`` file (readable by the user alone), and the terminal shows
+its last four characters and a short hash.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from claude_swap import billing_session as bs
+from claude_swap import endpoints, inbox
+from claude_swap.printer import accent, dimmed, error, muted
+
+FILE_NAME = "console_sessions.json"
+SITE_NAME = "Claude Console"
+# A sign-in mail takes about a minute and the link page spins about another.
+LOGIN_TIMEOUT_S = 300.0
+# Between two hands-free sign-ins of one run: never a burst of sign-in mails.
+LOGIN_PACE_S = 20.0
+
+_LINK_STATE = "/api/quirky-lollipop/link-state?organization_uuid={org}&include_candidates={cand}"
+_LINK = "/api/quirky-lollipop/link?organization_uuid={org}"
+_KEYS = "/api/console/organizations/{org}/api_keys?limit=1000&order=desc&include_archived=false"
+_KEY_CREATE = "/api/console/organizations/{org}/workspaces/{ws}/api_keys"
+_KEY_UPDATE = "/api/console/organizations/{org}/workspaces/{ws}/api_keys/{key}"
+
+
+class ConsoleError(bs.BillingSessionError):
+    """A Console request or sign-in could not be done."""
+
+
+def console_site() -> bs.Site:
+    """The Console's sign-in, for ``billing_session.capture_session``."""
+    return bs.Site(
+        name="the Claude Console",
+        base=endpoints.console_base,
+        link_host=inbox.CONSOLE_HOST,
+        cookie_domain="platform.claude.com",
+        # The page has other (header) submit buttons before the form's.
+        continue_button="button[data-testid=continue]",
+        ready_selector="iframe[src*=hcaptcha]",
+        profile_prefix="console-",
+    )
+
+
+def session_store(root: Path) -> bs.SessionStore:
+    """Console sessions, one per account email (a Console login is per user)."""
+    return bs.SessionStore(root, FILE_NAME)
+
+
+def _identity(email: str) -> tuple[str, str]:
+    return (email, "")
+
+
+# --- models --------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CreditLink:
+    """claude.ai's monthly API credit for one plan (Settings > Billing)."""
+
+    status: str  # "linked" | "eligible" | "ineligible" | what claude.ai says
+    reason: str | None = None  # why ineligible ("tenure_pending", "plan_not_eligible")
+    eligible_from: str | None = None
+    console_org_id: str | None = None
+    console_org_name: str | None = None
+    linked_at: str | None = None
+    monthly_credit_usd: str | None = None
+    next_grant_at: str | None = None
+    grants_held_reason: str | None = None  # e.g. "subscription_not_active"
+    granted_total_usd: str | None = None
+    last_grant_usd: str | None = None
+    last_grant_at: str | None = None
+    terms_version: str | None = None
+    candidates: tuple[dict, ...] = ()  # orgs it could link: {"id", "name", "reason"}
+
+
+@dataclass(frozen=True)
+class CreditGrant:
+    """One credit tranche of a Console org (Billing > credit grants)."""
+
+    name: str
+    remaining_usd: float
+    granted_usd: float
+    expires_at: str | None  # the expiry the Console shows
+    granted_at: str | None
+    kind: str  # "promo" (a granted credit) | "paid" (bought)
+    hard_expires_at: str | None = None  # when it is actually removed, if later
+
+
+@dataclass(frozen=True)
+class ApiKey:
+    id: str
+    name: str
+    last4: str | None
+    created_at: str | None
+    status: str
+    workspace_id: str | None
+
+
+@dataclass(frozen=True)
+class ConsoleOrg:
+    uuid: str
+    name: str
+    balance_usd: float | None
+    grants: tuple[CreditGrant, ...]
+    offers: tuple[str, ...]  # claimable credit offers, by name
+    payment_methods: int | None
+    auto_reload: str | None  # "enabled" | "disabled" | ...
+    keys: tuple[ApiKey, ...]
+
+
+@dataclass
+class AccountConsole:
+    number: str
+    email: str
+    plan: str | None = None
+    credit: CreditLink | None = None
+    credit_error: str | None = None
+    console: str = "not read"  # "ok" | "no session" | "no console org" | "not read" | error text
+    orgs: list[ConsoleOrg] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# --- parsing -------------------------------------------------------------------
+
+
+def _str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _cents(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return round(value / 100, 2)
+
+
+def parse_credit_link(payload: object) -> CreditLink:
+    """``link-state``: linked, eligible (with candidates and terms) or not."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("status"), str):
+        return CreditLink(status="unknown")
+    link = payload.get("link") if isinstance(payload.get("link"), dict) else {}
+    org = link.get("console_org") if isinstance(link.get("console_org"), dict) else {}
+    last = payload.get("last_grant") if isinstance(payload.get("last_grant"), dict) else {}
+    terms = payload.get("terms") if isinstance(payload.get("terms"), dict) else {}
+    candidates = tuple(
+        {"id": c["id"], "name": _str(c.get("name")), "reason": _str(c.get("reason"))}
+        for c in payload.get("candidates") or []
+        if isinstance(c, dict) and isinstance(c.get("id"), str)
+    )
+    return CreditLink(
+        status=payload["status"],
+        reason=_str(payload.get("reason")),
+        eligible_from=_str(payload.get("eligible_from")),
+        console_org_id=_str(org.get("id")),
+        console_org_name=_str(org.get("name")),
+        linked_at=_str(link.get("linked_at")),
+        monthly_credit_usd=_str(payload.get("monthly_credit_usd")),
+        next_grant_at=_str(payload.get("next_grant_at")),
+        grants_held_reason=_str(payload.get("grants_held_reason")),
+        granted_total_usd=_str(payload.get("granted_total_usd")),
+        last_grant_usd=_str(last.get("amount_usd")),
+        last_grant_at=_str(last.get("period_start_at")),
+        terms_version=_str(terms.get("version")),
+        candidates=candidates,
+    )
+
+
+def parse_grants(payload: object) -> tuple[float | None, tuple[CreditGrant, ...]]:
+    """``prepaid/credits``: the balance and every tranche, soonest expiry first.
+
+    Granted credits are ``promo_tranches`` (e.g. "API credit (Ultra)"); bought
+    ones ``tranches``. A promo tranche's ``shown_expires_at`` is the expiry
+    the Console prints (the plan's bill time); ``expires_at`` can be later.
+    """
+    if not isinstance(payload, dict):
+        return None, ()
+    out = []
+    for kind, key in (("promo", "promo_tranches"), ("paid", "tranches")):
+        for t in payload.get(key) or []:
+            if not isinstance(t, dict):
+                continue
+            remaining = _cents(t.get("remaining_amount_minor_units"))
+            granted = _cents(t.get("granted_amount_minor_units"))
+            shown = _str(t.get("shown_expires_at")) or _str(t.get("expires_at"))
+            hard = _str(t.get("expires_at"))
+            out.append(CreditGrant(
+                name=_str(t.get("name")) or ("API credit" if kind == "promo" else "Purchased credit"),
+                remaining_usd=remaining if remaining is not None else 0.0,
+                granted_usd=granted if granted is not None else (remaining or 0.0),
+                expires_at=shown,
+                granted_at=_str(t.get("granted_at")),
+                kind=kind,
+                hard_expires_at=hard if hard != shown else None,
+            ))
+    out.sort(key=lambda g: g.expires_at or "9999")
+    return _cents(payload.get("amount")), tuple(out)
+
+
+def key_last4(hint: object) -> str | None:
+    """``sk-ant-api03-AbC...wxYZ`` → ``wxYZ`` (the Console only keeps a hint)."""
+    if not isinstance(hint, str) or len(hint) < 4:
+        return None
+    return hint[-4:]
+
+
+def parse_keys(payload: object) -> tuple[ApiKey, ...]:
+    rows = payload.get("data") if isinstance(payload, dict) else payload
+    out = []
+    for k in rows if isinstance(rows, list) else []:
+        if not isinstance(k, dict) or not isinstance(k.get("id"), str):
+            continue
+        out.append(ApiKey(
+            id=k["id"],
+            name=_str(k.get("name")) or "",
+            last4=key_last4(k.get("partial_key_hint")),
+            created_at=_str(k.get("created_at")),
+            status=_str(k.get("status")) or "unknown",
+            workspace_id=_str(k.get("workspace_id")),
+        ))
+    return tuple(out)
+
+
+def plan_name(org: dict | None) -> str | None:
+    """The plan as claude.ai's Billing page names it, from the org's tier.
+
+    Max 20x is called "Ultra" now (Billing page of a ``max_20x`` org,
+    2026-11-30); a ``max_5x`` org shows "Max plan".
+    """
+    if not isinstance(org, dict):
+        return None
+    tier = str(org.get("rate_limit_tier") or "")
+    if org.get("raven_type") or "raven" in tier:
+        return "Team"
+    if "max_20x" in tier:
+        return "Ultra"
+    if "max_5x" in tier:
+        return "Max"
+    if "pro" in tier:
+        return "Pro"
+    if tier == "default_claude_ai":
+        return "Free"
+    return tier or None
+
+
+# --- Console HTTP ----------------------------------------------------------------
+
+
+def _request(path: str, session_key: str, timeout: float = 40.0, *, post: dict | None = None) -> object:
+    """GET ``path`` on the Console with its session, or POST ``post`` as JSON."""
+    base = endpoints.console_base()
+    headers = {
+        "Cookie": f"sessionKey={session_key}",
+        "User-Agent": bs._UA,
+        "Accept": "application/json",
+        "Origin": base,
+        "Referer": base + "/settings/keys",
+    }
+    body = None
+    if post is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(post)
+    status, text = bs._http_get(base + path, headers, timeout, body)
+    return bs.parse_response(status, text, path, posted=post is not None, site=SITE_NAME)
+
+
+def fetch_console_orgs(session_key: str) -> list[dict]:
+    data = _request("/api/organizations", session_key)
+    return [o for o in data if isinstance(o, dict)] if isinstance(data, list) else []
+
+
+def fetch_console_email(session_key: str) -> str | None:
+    try:
+        data = _request("/api/account", session_key)
+    except (bs.BillingSessionError, FileNotFoundError):
+        return None
+    return _str(data.get("email_address")) if isinstance(data, dict) else None
+
+
+def api_orgs(orgs: list[dict]) -> list[dict]:
+    """The Console (API) organizations: those with the ``api`` capability."""
+    return [o for o in orgs if "api" in (o.get("capabilities") or []) and isinstance(o.get("uuid"), str)]
+
+
+def _optional(path: str, session_key: str) -> object:
+    """A read whose absence is an answer (404), not a failure."""
+    try:
+        return _request(path, session_key)
+    except FileNotFoundError:
+        return None
+
+
+def read_org(session_key: str, org: dict) -> ConsoleOrg:
+    """Everything ``console status`` shows for one Console org."""
+    uuid = org["uuid"]
+    base = f"/api/organizations/{uuid}"
+    balance, grants = parse_grants(_optional(base + "/prepaid/credits", session_key))
+    offers_raw = _optional(base + "/credit_offers?kind=api_credit_claim", session_key)
+    offers = tuple(
+        _str(o.get("name")) or _str(o.get("display_name")) or _str(o.get("id")) or "offer"
+        for o in (offers_raw or {}).get("offers") or []
+        if isinstance(o, dict)
+    ) if isinstance(offers_raw, dict) else ()
+    methods_raw = _optional(base + "/payment_methods", session_key)
+    methods = methods_raw.get("payment_methods") if isinstance(methods_raw, dict) else None
+    reload_raw = _optional(base + "/prepaid/auto_recharge", session_key)
+    keys = parse_keys(_optional(_KEYS.format(org=uuid), session_key))
+    return ConsoleOrg(
+        uuid=uuid,
+        name=_str(org.get("name")) or uuid,
+        balance_usd=balance,
+        grants=grants,
+        offers=offers,
+        payment_methods=len(methods) if isinstance(methods, list) else None,
+        auto_reload=_str(reload_raw.get("status")) if isinstance(reload_raw, dict) else None,
+        keys=keys,
+    )
+
+
+def create_key(session_key: str, org_uuid: str, name: str, workspace: str = "default") -> dict:
+    """POST what the Console's "Create key" sends; the answer carries ``raw_key``.
+
+    The page adds a ``client_attestation`` only when it has minted one; a
+    Console that insists answers ``missing_client_attestation``.
+    """
+    data = _request(_KEY_CREATE.format(org=org_uuid, ws=workspace), session_key, post={"name": name})
+    if not isinstance(data, dict) or not isinstance(data.get("raw_key"), str):
+        raise ConsoleError("the Console created no key (no raw_key in its answer)")
+    return data
+
+
+def archive_key(session_key: str, org_uuid: str, key_id: str, workspace: str = "default") -> object:
+    """The Console's "Delete key": the key's status set to ``archived``."""
+    return _request(
+        _KEY_UPDATE.format(org=org_uuid, ws=workspace or "default", key=key_id),
+        session_key, post={"status": "archived"},
+    )
+
+
+# --- claude.ai side ----------------------------------------------------------------
+
+
+def fetch_credit_link(session_key: str, org_uuid: str, *, candidates: bool = False) -> CreditLink:
+    """The plan's monthly API credit, read with the claude.ai session."""
+    path = _LINK_STATE.format(org=org_uuid, cand="true" if candidates else "false")
+    return parse_credit_link(bs._request(path, session_key))
+
+
+def link_request(org_uuid: str, console_org_id: str, terms_version: str | None) -> tuple[str, dict]:
+    """The request Settings > Billing > "Link organization" sends (without
+    the ``client_attestation`` the page adds from its browser check)."""
+    body: dict = {"console_org_id": console_org_id}
+    if terms_version:
+        body["terms_version"] = terms_version
+    return _LINK.format(org=org_uuid), body
+
+
+# --- sessions --------------------------------------------------------------------
+
+
+def login(root: Path, email: str, *, chrome: str | None = None,
+          timeout_s: float = LOGIN_TIMEOUT_S, out=print) -> str:
+    """Sign ``email`` in to the Console hands-free and store the session.
+
+    The same path as ``aswap login --auto``: aswap's own browser (a profile
+    of its own, so the claude.ai one is untouched), the login mailboxes, and
+    the first wall (no mail, a captcha, phone check) raises ``LoginWall``.
+    """
+    key = bs.capture_session(
+        _identity(email), root, chrome=chrome, timeout_s=timeout_s, out=out, strict=True,
+        site=console_site(), orgs_fetch=fetch_console_orgs, email_fetch=fetch_console_email,
+    )
+    session_store(root).put(_identity(email), key)
+    return key
+
+
+def _console_orgs(root: Path, email: str, *, auto_login: bool, chrome=None, out=print):
+    """``(session_key, orgs)`` with a live Console session, signing in when
+    allowed; ``(None, reason)`` when there is none."""
+    store = session_store(root)
+    row = store.get(_identity(email))
+    key = row["sessionKey"] if bs.session_usable(row) else None
+    if key:
+        try:
+            orgs = fetch_console_orgs(key)
+            store.mark(_identity(email), "ok")
+            return key, orgs
+        except bs.SessionBlocked:
+            raise
+        except bs.SessionExpired:
+            store.mark(_identity(email), "expired")
+            key = None
+    if not auto_login:
+        return None, "no session" if row is None else "session expired"
+    key = login(root, email, chrome=chrome, out=out)
+    return key, fetch_console_orgs(key)
+
+
+# --- CLI ---------------------------------------------------------------------------
+
+
+def _switcher(debug: bool):
+    from claude_swap.switcher import ClaudeAccountSwitcher
+
+    return ClaudeAccountSwitcher(debug=debug)
+
+
+def _claude_session(sw, email: str, org: str) -> str | None:
+    row = sw._sessions.get((email, org or ""))
+    return row["sessionKey"] if bs.session_usable(row) else None
+
+
+def _read_account(sw, num: str, email: str, org: str, *, console: bool, auto_login: bool,
+                  chrome=None, out=print) -> AccountConsole:
+    acct = AccountConsole(number=str(num), email=email)
+    key = _claude_session(sw, email, org)
+    if key and org:
+        try:
+            mine = [o for o in bs.fetch_organizations(key) if o.get("uuid") == org]
+            acct.plan = plan_name(mine[0] if mine else None)
+            acct.credit = fetch_credit_link(key, org)
+        except (bs.BillingSessionError, FileNotFoundError) as e:
+            acct.credit_error = str(e) if not isinstance(e, FileNotFoundError) else "not found"
+    else:
+        acct.credit_error = "no claude.ai session (aswap login N --auto)"
+    if not console:
+        return acct
+    try:
+        ckey, orgs = _console_orgs(sw.backup_dir, email, auto_login=auto_login, chrome=chrome, out=out)
+    except bs.LoginWall as e:
+        acct.console = f"sign-in stopped: {e.kind}: {e}"
+        return acct
+    except bs.BillingSessionError as e:
+        acct.console = str(e)
+        return acct
+    if ckey is None:
+        acct.console = orgs
+        return acct
+    found = api_orgs(orgs)
+    if not found:
+        acct.console = "no console org / onboarding not done"
+        return acct
+    try:
+        acct.orgs = [read_org(ckey, o) for o in found]
+    except bs.BillingSessionError as e:
+        acct.console = str(e)
+        return acct
+    acct.console = "ok"
+    return acct
+
+
+def _utc(iso: str | None) -> str:
+    from datetime import datetime, timezone
+
+    if not iso:
+        return "?"
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return iso
+    return dt.strftime("%Y-%m-%d %H:%MZ")
+
+
+def _credit_text(c: CreditLink | None, err: str | None) -> str:
+    if c is None:
+        return f"unknown ({err})" if err else "unknown"
+    if c.status == "linked":
+        text = f"linked to {c.console_org_name or c.console_org_id}"
+        if c.monthly_credit_usd:
+            text += f", ${c.monthly_credit_usd}/month"
+        if c.next_grant_at:
+            text += f", next {_utc(c.next_grant_at)}"
+        if c.grants_held_reason:
+            text += f" (grants held: {c.grants_held_reason})"
+        return text
+    if c.status == "ineligible":
+        text = f"not eligible ({c.reason or '?'})"
+        if c.eligible_from:
+            text += f" until {_utc(c.eligible_from)}"
+        return text
+    if c.status == "eligible":
+        return "eligible, not linked: aswap console link-credit N --org ID"
+    return c.status
+
+
+def _print_account(a: AccountConsole) -> None:
+    print(f"  {a.number}: {accent(a.email)}  {muted('plan: ' + (a.plan or 'unknown'))}")
+    print(f"     Credit: {_credit_text(a.credit, a.credit_error)}")
+    if a.console != "ok":
+        print(dimmed(f"     Console: {a.console}"))
+        return
+    for org in a.orgs:
+        pay = "none" if not org.payment_methods else str(org.payment_methods)
+        bal = "?" if org.balance_usd is None else f"${org.balance_usd:.2f}"
+        print(f"     Console org {org.name} ({org.uuid[:8]}): balance {bal}, payment methods {pay}, "
+              f"auto-reload {org.auto_reload or '?'}")
+        for g in org.grants:
+            print(f"       {g.name}: ${g.remaining_usd:.2f} of ${g.granted_usd:.2f}, "
+                  f"expires {_utc(g.expires_at)}, granted {_utc(g.granted_at)}")
+        if not org.grants:
+            print(dimmed("       no credit"))
+        for name in org.offers:
+            print(accent(f"       claimable offer: {name}"))
+        for k in org.keys:
+            print(dimmed(f"       key {k.name} …{k.last4 or '????'}  {k.status}  created {_utc(k.created_at)}"))
+
+
+def _accounts(sw, wanted: list[str]) -> list[tuple[str, str, str]]:
+    if wanted:
+        out = []
+        for a in wanted:
+            num, email, org = sw.resolve_account(a)
+            out.append((str(num), email, org or ""))
+        return out
+    return [(str(n), e, o or "") for n, e, _on, o, _a, _c, _al in sw._build_accounts_info()]
+
+
+def _status(sw, args) -> None:
+    rows = []
+    named = bool(args.accounts)
+    logins = 0
+    for num, email, org in _accounts(sw, args.accounts):
+        has_console = session_store(sw.backup_dir).get(_identity(email)) is not None
+        acct = _read_account(sw, num, email, org, console=False, auto_login=False)
+        # The Console is read for accounts that were named, already have a
+        # Console session, or hold a linked credit: a run over every account
+        # never mails a sign-in link to an account with nothing to read.
+        read_console = named or has_console or (acct.credit is not None and acct.credit.status == "linked")
+        if read_console:
+            if logins and not has_console and not args.no_login:
+                time.sleep(LOGIN_PACE_S)
+            acct = _read_account(sw, num, email, org, console=True,
+                                 auto_login=not args.no_login, chrome=args.chrome,
+                                 out=(lambda m: None) if args.json else print)
+            logins += 0 if has_console else 1
+        rows.append(acct)
+        if not args.json:
+            _print_account(acct)
+    if args.json:
+        print(json.dumps({"accounts": [r.to_dict() for r in rows]}, indent=2))
+
+
+def _pick_org(orgs: list[dict], wanted: str | None, credit: CreditLink | None) -> dict:
+    found = api_orgs(orgs)
+    if wanted:
+        hit = [o for o in found if o["uuid"] == wanted or o["uuid"].startswith(wanted)]
+        if len(hit) != 1:
+            raise ConsoleError(f"no single Console org matches {wanted}")
+        return hit[0]
+    if credit is not None and credit.console_org_id:
+        hit = [o for o in found if o["uuid"] == credit.console_org_id]
+        if hit:
+            return hit[0]
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        raise ConsoleError("no console org / onboarding not done")
+    names = ", ".join(f"{o['uuid'][:8]} {o.get('name')}" for o in found)
+    raise ConsoleError(f"several Console orgs ({names}): pick one with --org")
+
+
+def _restrict_to_user(path: Path) -> None:
+    """Owner-only access: 0600 off Windows, an ACL with only the user on it."""
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return
+    user = os.environ.get("USERNAME")
+    if not user:
+        raise ConsoleError("cannot restrict the key file: USERNAME is not set")
+    done = subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+        capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if done.returncode != 0:
+        raise ConsoleError(f"cannot restrict the key file (icacls exit {done.returncode})")
+
+
+def write_key_file(path: Path, raw_key: str) -> None:
+    """Create ``path`` (never overwrite), user-only, holding the key alone."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        _restrict_to_user(Path(path))
+        os.write(fd, raw_key.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def key_fingerprint(raw_key: str) -> str:
+    """The first 8 hex of the key's sha256 (safe to print and compare)."""
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:8]
+
+
+def _session_for(sw, email: str, args) -> tuple[str, list[dict]]:
+    key, orgs = _console_orgs(sw.backup_dir, email, auto_login=not args.no_login,
+                              chrome=getattr(args, "chrome", None))
+    if key is None:
+        raise ConsoleError(f"{orgs}: aswap console login {email} --auto")
+    return key, orgs
+
+
+def _create_key(sw, args) -> None:
+    num, email, org = sw.resolve_account(args.account)
+    out = Path(args.out)
+    if out.exists():
+        raise ConsoleError(f"{out} exists; give a new --out file (a key file is never overwritten)")
+    key, orgs = _session_for(sw, email, args)
+    cl_key = _claude_session(sw, email, org)
+    credit = fetch_credit_link(cl_key, org) if cl_key and org else None
+    target = _pick_org(orgs, args.org, credit)
+    made = create_key(key, target["uuid"], args.name)
+    raw = made.pop("raw_key")
+    try:
+        write_key_file(out, raw)
+    except BaseException:
+        # The key exists in the Console but could not be saved: say which, so
+        # it can be deleted, and never show it.
+        error(f"Error: key {made.get('id')} was created but {out} could not be written; "
+              f"delete it: aswap console revoke-key {num} {made.get('id')} --yes")
+        raise
+    print(accent(f"  {num}: {email}  created key {args.name} in {target.get('name')} ({target['uuid'][:8]})"))
+    print(f"     id {made.get('id')}  last4 {raw[-4:]}  sha8 {key_fingerprint(raw)}  -> {out}")
+
+
+def _revoke_key(sw, args) -> None:
+    num, email, _org = sw.resolve_account(args.account)
+    key, orgs = _session_for(sw, email, args)
+    for o in ([o for o in api_orgs(orgs) if not args.org or o["uuid"].startswith(args.org)]):
+        for k in parse_keys(_request(_KEYS.format(org=o["uuid"]), key)):
+            if args.key in (k.id, k.name):
+                if not args.yes:
+                    print(f"  {num}: {email}  would delete key {k.name} …{k.last4} ({k.id}) "
+                          f"in {o.get('name')}; add --yes to delete it")
+                    return
+                archive_key(key, o["uuid"], k.id, k.workspace_id or "default")
+                print(accent(f"  {num}: {email}  deleted key {k.name} …{k.last4} ({k.id})"))
+                return
+    raise ConsoleError(f"no active key {args.key} in {email}'s Console orgs")
+
+
+def _link_credit(sw, args) -> None:
+    num, email, org = sw.resolve_account(args.account)
+    key = _claude_session(sw, email, org)
+    if not key or not org:
+        raise ConsoleError(f"no claude.ai session for {email}: aswap login {num} --auto")
+    state = fetch_credit_link(key, org, candidates=True)
+    if state.status == "linked":
+        raise ConsoleError(f"{email}'s credit is already linked to {state.console_org_name} (a link is permanent)")
+    if state.status != "eligible":
+        raise ConsoleError(f"{email} cannot link a credit: {_credit_text(state, None)}")
+    pick = [c for c in state.candidates if c["id"] == args.org]
+    if not pick:
+        names = ", ".join(f"{c['id']} {c['name']}" + (f" ({c['reason']})" if c["reason"] else "")
+                          for c in state.candidates) or "none"
+        raise ConsoleError(f"{args.org} is not one of {email}'s linkable orgs: {names}")
+    if pick[0]["reason"]:
+        raise ConsoleError(f"{pick[0]['name']} cannot be linked: {pick[0]['reason']}")
+    path, body = link_request(org, args.org, state.terms_version)
+    print(f"  {num}: {email}  link the monthly API credit to {accent(pick[0]['name'] or args.org)} ({args.org})")
+    print(dimmed("     PERMANENT: claude.ai never lets this plan link another org."))
+    print(f"     POST {endpoints.claude_ai_base()}{path}")
+    print("     headers: Cookie: sessionKey=<redacted>, Content-Type: application/json, "
+          f"Origin: {endpoints.claude_ai_base()}")
+    print(f"     body: {json.dumps(body)}")
+    if not args.yes:
+        print(dimmed("     dry run: nothing sent; add --yes to link it"))
+        return
+    try:
+        result = bs._request(path, key, post=body)
+    except bs.BillingSessionError as e:
+        raise ConsoleError(
+            f"claude.ai refused the link ({e}); the Billing page adds a browser check "
+            "(client_attestation): link it there if it keeps refusing"
+        ) from None
+    state = parse_credit_link(result.get("state") if isinstance(result, dict) else None)
+    print(accent(f"     linked: {_credit_text(state, None)}"))
+
+
+def _login(sw, args) -> None:
+    num, email, _org = sw.resolve_account(args.account)
+    if not args.auto:
+        raise ConsoleError("the Console sign-in is hands-free only: aswap console login N --auto")
+    if not inbox.load_sources(sw.backup_dir):
+        raise ConsoleError("no login mailbox is connected (aswap inbox add ...)")
+    print(f"Account-{num}: {accent(email)}")
+    key = login(sw.backup_dir, email, chrome=args.chrome, timeout_s=args.timeout)
+    found = api_orgs(fetch_console_orgs(key))
+    note = ", ".join(o.get("name") or o["uuid"] for o in found) or "no console org / onboarding not done"
+    print(accent(f"  Console session stored ({note})"))
+
+
+def console_command(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog="aswap console",
+        description="API credits and keys from claude.ai and the Claude Console, per account.",
+    )
+    parser.add_argument("--debug", action="store_true")
+    sub = parser.add_subparsers(dest="action")
+    p = sub.add_parser("status", help="plan credit, Console credit grants, offers, payment and keys")
+    p.add_argument("accounts", nargs="*", metavar="NUM|EMAIL", help="default: every account")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-login", action="store_true",
+                   help="never sign in to the Console; accounts without a session say so")
+    p.add_argument("--chrome", metavar="PATH")
+    p = sub.add_parser("login", help="sign in to the Console hands-free and store the session")
+    p.add_argument("account", metavar="NUM|EMAIL")
+    p.add_argument("--auto", action="store_true", help="read the sign-in link from the login mailboxes")
+    p.add_argument("--chrome", metavar="PATH")
+    p.add_argument("--timeout", type=float, default=LOGIN_TIMEOUT_S)
+    p = sub.add_parser("create-key", help="create an API key; it goes only to --out")
+    p.add_argument("account", metavar="NUM|EMAIL")
+    p.add_argument("--name", required=True)
+    p.add_argument("--out", required=True, metavar="FILE", help="new file for the key (user-only access)")
+    p.add_argument("--org", metavar="UUID", help="Console org (default: the credit-linked or only one)")
+    p.add_argument("--no-login", action="store_true")
+    p.add_argument("--chrome", metavar="PATH")
+    p = sub.add_parser("revoke-key", help="delete an API key (by id or name)")
+    p.add_argument("account", metavar="NUM|EMAIL")
+    p.add_argument("key", metavar="KEY_ID|NAME")
+    p.add_argument("--org", metavar="UUID")
+    p.add_argument("--yes", action="store_true", help="delete it (without: say what would be deleted)")
+    p.add_argument("--no-login", action="store_true")
+    p.add_argument("--chrome", metavar="PATH")
+    p = sub.add_parser("link-credit", help="link the plan's monthly API credit to a Console org (permanent)")
+    p.add_argument("account", metavar="NUM|EMAIL")
+    p.add_argument("--org", required=True, metavar="CONSOLE_ORG_ID")
+    p.add_argument("--yes", action="store_true", help="send it (without: show the request only)")
+    args = parser.parse_args(argv)
+    if args.action is None:
+        parser.error("a subcommand is required: status, login, create-key, revoke-key, link-credit")
+    try:
+        sw = _switcher(args.debug)
+        {"status": _status, "login": _login, "create-key": _create_key,
+         "revoke-key": _revoke_key, "link-credit": _link_credit}[args.action](sw, args)
+    except bs.LoginWall as e:
+        error(f"Error: Console sign-in stopped ({e.kind}): {e}")
+        sys.exit(1)
+    except bs.SessionExpired as e:
+        error(f"Error: {e}: aswap console login N --auto (Console) or aswap login N --auto (claude.ai)")
+        sys.exit(1)
+    except bs.BillingSessionError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+    except Exception as e:  # noqa: BLE001 - CLI boundary
+        from claude_swap.exceptions import ClaudeSwitchError
+
+        if isinstance(e, ClaudeSwitchError):
+            error(f"Error: {e}")
+            sys.exit(1)
+        raise

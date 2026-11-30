@@ -132,14 +132,18 @@ def session_usable(row: dict | None, now: float | None = None) -> bool:
 
 
 class SessionStore:
-    """``<root>/billing_sessions.json``: identity → claude.ai session."""
+    """``<root>/billing_sessions.json``: identity → claude.ai session.
 
-    def __init__(self, root: Path) -> None:
+    ``file_name`` keeps another site's sessions the same way in a file of
+    their own (the Claude Console's, ``console.py``).
+    """
+
+    def __init__(self, root: Path, file_name: str = FILE_NAME) -> None:
         self.root = Path(root)
-        self.path = self.root / FILE_NAME
+        self.path = self.root / file_name
 
     def _lock(self) -> FileLock:
-        return FileLock(self.root / ".billing_sessions.lock")
+        return FileLock(self.root / f".{Path(self.path.name).stem}.lock")
 
     def rows(self) -> dict[str, dict]:
         try:
@@ -311,23 +315,32 @@ def _request(
         headers["Content-Type"] = "application/json"
         headers["Referer"] = base + "/settings/usage"
         status, body = _http_get(base + path, headers, timeout, json.dumps(post))
+    return parse_response(status, body, path, posted=post is not None)
+
+
+def parse_response(status: int, body: str, path: str, *, posted: bool = False, site: str = "claude.ai") -> object:
+    """A web-session response as data, or the error it means.
+
+    Shared with the Claude Console (``console.py``), whose web API answers
+    the same way; ``site`` only names it in the messages.
+    """
     if status >= 400:
         if status == 429 or "cf-chl" in body or "Just a moment" in body:
-            raise SessionBlocked(f"claude.ai refused ({status}); retry later")
+            raise SessionBlocked(f"{site} refused ({status}); retry later")
         if status == 404:
             raise FileNotFoundError(path)
         if status == 403 and '"permission_error"' in body:
-            raise PermissionDenied(f"claude.ai refused access ({status})")
+            raise PermissionDenied(f"{site} refused access ({status})")
         if status in (401, 403):
-            raise SessionExpired(f"claude.ai session rejected ({status})")
-        raise BillingSessionError(f"claude.ai HTTP {status}")
-    if post is not None and not body.strip():
+            raise SessionExpired(f"{site} session rejected ({status})")
+        raise BillingSessionError(f"{site} HTTP {status}")
+    if posted and not body.strip():
         return {}
     try:
         return json.loads(body)
     except ValueError:
         # An HTML page on a 200 is the login redirect.
-        raise SessionExpired("claude.ai returned a page, not data") from None
+        raise SessionExpired(f"{site} returned a page, not data") from None
 
 
 def fetch_organizations(session_key: str) -> list[dict]:
@@ -897,6 +910,36 @@ def open_signed_in(root: Path, email: str, session_key: str, *, chrome: str | No
 
 _EMAIL_INPUT = "input#email, input[type=email]"
 _CONTINUE_BUTTON = "button[data-testid=continue], button[type=submit]"
+
+
+@dataclass(frozen=True)
+class Site:
+    """A site the sign-in drives: claude.ai, or the Claude Console
+    (``console.py``). Both sign in by email magic link and keep a
+    ``sessionKey`` cookie; they differ in where, and in what the form needs.
+    """
+
+    name: str
+    base: object  # () -> base URL (from endpoints, so tests can point it elsewhere)
+    link_host: str  # host of the magic links it mails (inbox.py)
+    cookie_domain: str
+    continue_button: str = _CONTINUE_BUTTON
+    # An element that must exist before Continue does anything. The
+    # Console's Continue sends nothing until its invisible hCaptcha has
+    # loaded (2026-11-30: pressed sooner, no send_magic_link request left).
+    ready_selector: str | None = None
+    profile_prefix: str = ""
+
+    def login_url(self) -> str:
+        return self.base() + "/login"
+
+    def profile(self, root: Path, email: str) -> Path:
+        return profile_dir(root, self.profile_prefix + email)
+
+
+CLAUDE_AI_SITE = Site(
+    name="claude.ai", base=lambda: CLAUDE, link_host="claude.ai", cookie_domain="claude.ai",
+)
 # claude.ai sometimes answers Continue with "Couldn't verify your browser.
 # Try again." (its bot check failed). Owner ask 2026-11-16: try again by
 # itself, up to this many times, before leaving it to the person.
@@ -934,7 +977,7 @@ async def _nd_after_continue(tab, wait_s: float = _CHECK_WAIT_S) -> str:
 
 async def _nd_submit_email(
     tab, field, email: str, out, wait_s: float = _CHECK_WAIT_S,
-    retries: int = BROWSER_CHECK_RETRIES,
+    retries: int = BROWSER_CHECK_RETRIES, button_selector: str = _CONTINUE_BUTTON,
 ) -> bool:
     """Type ``email``, press Continue, and retry a failed browser check.
 
@@ -961,7 +1004,7 @@ async def _nd_submit_email(
                 pass
         await field.focus()
         await tab.send(cdp.input_.insert_text(email))
-        button = await tab.select(_CONTINUE_BUTTON, timeout=5)
+        button = await tab.select(button_selector, timeout=5)
         await button.click()
         if await _nd_after_continue(tab, wait_s) != "error":
             return True
@@ -987,6 +1030,7 @@ async def _nd_prefill_email(
     check_wait_s: float = _CHECK_WAIT_S,
     strict: bool = False,
     stop_event=None,
+    site: Site = CLAUDE_AI_SITE,
 ) -> bool:
     """Type ``email`` into claude.ai's login form and press Continue.
 
@@ -1017,9 +1061,15 @@ async def _nd_prefill_email(
             except Exception:
                 where = "unknown page"
             raise LoginWall(
-                WALL_NO_FORM, f"claude.ai did not show its email sign-in form (on {where})",
+                WALL_NO_FORM, f"{site.name} did not show its email sign-in form (on {where})",
             ) from None
         return False
+    if site.ready_selector:
+        try:
+            await tab.select(site.ready_selector, timeout=30)
+            await asyncio.sleep(2)
+        except Exception:
+            pass  # Continue still gets its chance; a missing mail is reported as such
     sources, snapshots = await asyncio.to_thread(_snapshot_inboxes, inbox_root, out)
     if strict and not sources:
         raise LoginWall(
@@ -1037,6 +1087,7 @@ async def _nd_prefill_email(
             sent = await _nd_submit_email(
                 tab, field, email, out, wait_s=check_wait_s,
                 retries=AUTO_BROWSER_CHECK_RETRIES if strict else BROWSER_CHECK_RETRIES,
+                button_selector=site.continue_button,
             )
         except Exception as e:
             if strict:
@@ -1054,7 +1105,7 @@ async def _nd_prefill_email(
         out(f"Entered {email} and pressed Continue — watching {watched} for the sign-in link...")
         link = await asyncio.to_thread(
             _await_link, sources, email, snapshots, stop, out,
-            AUTO_LINK_WAIT_S if strict else None,
+            AUTO_LINK_WAIT_S if strict else None, site.link_host,
         )
         sources = []  # _await_link closed them
     except LoginWall:
@@ -1106,11 +1157,14 @@ def _snapshot_inboxes(root: Path | None, out) -> tuple[list, list]:
 
 def _await_link(
     sources: list, email: str, snapshots: list, stop, out, timeout_s: float | None = None,
+    host: str = "claude.ai",
 ) -> str | None:
     """Wait on its own thread for the link, then close the mailboxes there."""
     from claude_swap import inbox
 
     extra = {} if timeout_s is None else {"timeout_s": timeout_s}
+    if host != inbox.CLAUDE_AI_HOST:
+        extra["host"] = host
     try:
         return inbox.wait_for_link(
             sources, email, snapshots, stop=stop.is_set, sleep=stop.wait, out=out, **extra,
@@ -1120,7 +1174,10 @@ def _await_link(
             source.close()
 
 
-def _start_prefill(tab, email: str | None, out, root: Path | None = None, *, strict: bool = False):
+def _start_prefill(
+    tab, email: str | None, out, root: Path | None = None, *, strict: bool = False,
+    site: Site = CLAUDE_AI_SITE,
+):
     import asyncio
 
     if not email or "@" not in email:
@@ -1131,7 +1188,10 @@ def _start_prefill(tab, email: str | None, out, root: Path | None = None, *, str
 
     stop = threading.Event()
     task = asyncio.ensure_future(
-        _nd_prefill_email(tab, email, out, inbox_root=root, strict=strict, stop_event=stop)
+        _nd_prefill_email(
+            tab, email, out, inbox_root=root, strict=strict, stop_event=stop,
+            **({} if site is CLAUDE_AI_SITE else {"site": site}),
+        )
     )
     task.aswap_stop = stop
     return task
@@ -1228,6 +1288,7 @@ async def _nd_capture_session(
     orgs_fetch,
     email_fetch,
     strict: bool = False,
+    site: Site = CLAUDE_AI_SITE,
 ) -> "str | tuple[str, NodriverBrowser]":
     """Async implementation of ``capture_session`` using nodriver."""
     import asyncio
@@ -1236,7 +1297,7 @@ async def _nd_capture_session(
 
     email, org_uuid = identity
     exe = find_chrome(chrome)
-    profile = profile_dir(root, email)
+    profile = site.profile(root, email)
     profile.mkdir(parents=True, exist_ok=True)
 
     browser = await nodriver.start(
@@ -1244,13 +1305,16 @@ async def _nd_capture_session(
         browser_executable_path=str(exe),
         browser_args=["--no-first-run", "--no-default-browser-check"],
     )
-    tab = await browser.get(f"{CLAUDE}/login")
+    tab = await browser.get(site.login_url())
     if strict:
-        out(f"Signing in to claude.ai as {email} hands-free (up to {int(timeout_s)}s)...")
+        out(f"Signing in to {site.name} as {email} hands-free (up to {int(timeout_s)}s)...")
     else:
-        out(f"Sign in to claude.ai as {email} in the window that opened (waiting {int(timeout_s)}s)...")
+        out(f"Sign in to {site.name} as {email} in the window that opened (waiting {int(timeout_s)}s)...")
     try:
-        prefill = _start_prefill(tab, email, out, root, **({"strict": True} if strict else {}))
+        extra: dict = {"strict": True} if strict else {}
+        if site is not CLAUDE_AI_SITE:
+            extra["site"] = site
+        prefill = _start_prefill(tab, email, out, root, **extra)
     except LoginWall:
         await _nd_stop(browser)
         raise
@@ -1266,7 +1330,7 @@ async def _nd_capture_session(
                     raise wall
                 await walls.check(tab)
             cookies = await _nd_cookies(browser)
-            key = _session_cookie(cookies)
+            key = _session_cookie(cookies, site.cookie_domain)
             if key and key not in rejected:
                 try:
                     orgs = orgs_fetch(key)
@@ -1569,9 +1633,9 @@ async def _nd_mint_oauth_tokens(
     return token_data
 
 
-def _session_cookie(cookies: list[dict]) -> str | None:
+def _session_cookie(cookies: list[dict], domain: str = "claude.ai") -> str | None:
     for c in cookies:
-        if c.get("name") == "sessionKey" and str(c.get("domain", "")).lstrip(".").endswith("claude.ai"):
+        if c.get("name") == "sessionKey" and str(c.get("domain", "")).lstrip(".").endswith(domain):
             value = c.get("value")
             if isinstance(value, str) and value:
                 return value
@@ -1595,8 +1659,12 @@ def capture_session(
     sleep=time.sleep,
     _use_nodriver: bool | None = None,
     strict: bool = False,
+    site: Site = CLAUDE_AI_SITE,
 ) -> "str | tuple[str, NodriverBrowser]":
     """Open a dedicated browser profile on claude.ai and return its sessionKey.
+
+    ``site`` signs in to another site the same way (the Claude Console);
+    only the nodriver path drives one.
 
     ``strict`` is the hands-free mode (``aswap login --auto``): the email is
     entered, the link is read from the login mailboxes, and anything only a
@@ -1628,11 +1696,12 @@ def capture_session(
         connect = CdpBrowser.connect
 
     if use_nd:
+        extra = {} if site is CLAUDE_AI_SITE else {"site": site}
         return _nd_run(_nd_capture_session(
             identity, root, chrome, timeout_s, poll_s, keep_browser,
-            out, orgs_fetch, email_fetch, strict=strict,
+            out, orgs_fetch, email_fetch, strict=strict, **extra,
         ))
-    if strict:
+    if strict or site is not CLAUDE_AI_SITE:
         raise CaptureError("a hands-free sign-in needs nodriver")
 
     # Legacy CDP path (used by tests and when nodriver is unavailable).

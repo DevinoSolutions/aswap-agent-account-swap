@@ -7,8 +7,9 @@ over IMAP. After ``aswap login`` presses Continue, aswap watches every
 connected mailbox for the magic link claude.ai just sent and opens it in the
 login window, so signing in needs no hands.
 
-A link is ``https://claude.ai/magic-link#<nonce>:<base64 email>``: the email
-it signs in is inside the link, so a forwarded copy is matched by its own
+A link is ``https://claude.ai/magic-link#<nonce>:<base64 email>`` (the
+Claude Console's are the same on ``platform.claude.com``, see console.py):
+the email it signs in is inside the link, so a forwarded copy is matched by its own
 link, not by headers a forwarder may rewrite. Only mail that arrives after
 the request counts (each mailbox is snapshotted before Continue), so an
 older, already-used link is never opened.
@@ -40,7 +41,15 @@ DEFAULT_HOST = "imap.gmail.com"
 SENDER_DOMAIN = "mail.anthropic.com"
 KINDS = ("google", "outlook", "imap")
 
-_LINK = re.compile(r"https://claude\.ai/magic-link#[0-9A-Za-z]+:[0-9A-Za-z+/=_-]+")
+# The site a link signs in to: claude.ai, or the Claude Console. A sign-in
+# only ever opens a link for its own site, so a Console mail that lands
+# beside a claude.ai one (same account, same minute) is never mixed up.
+CLAUDE_AI_HOST = "claude.ai"
+CONSOLE_HOST = "platform.claude.com"
+_LINKS = {
+    host: re.compile(rf"https://{re.escape(host)}/magic-link#[0-9A-Za-z]+:[0-9A-Za-z+/=_-]+")
+    for host in (CLAUDE_AI_HOST, CONSOLE_HOST)
+}
 
 
 class InboxError(Exception):
@@ -144,13 +153,13 @@ def link_email(link: str) -> str | None:
     return None
 
 
-def text_links(text: str) -> list[str]:
-    """Every claude.ai magic link in ``text``, in order, without repeats."""
-    return list(dict.fromkeys(_LINK.findall(text)))
+def text_links(text: str, host: str = CLAUDE_AI_HOST) -> list[str]:
+    """Every ``host`` magic link in ``text``, in order, without repeats."""
+    return list(dict.fromkeys(_LINKS[host].findall(text)))
 
 
-def message_links(raw: bytes) -> list[str]:
-    """Every claude.ai magic link in one RFC 822 message, in order."""
+def message_links(raw: bytes, host: str = CLAUDE_AI_HOST) -> list[str]:
+    """Every ``host`` magic link in one RFC 822 message, in order."""
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     found: list[str] = []
     for part in msg.walk():
@@ -160,7 +169,7 @@ def message_links(raw: bytes) -> list[str]:
             text = part.get_content()
         except (LookupError, ValueError):
             continue
-        for link in text_links(text):
+        for link in text_links(text, host):
             if link not in found:
                 found.append(link)
     return found
@@ -264,15 +273,15 @@ class Inbox:
                 return item[1]
         return None
 
-    def find_link(self, account_email: str, after_uid: int) -> str | None:
-        """Newest magic link for ``account_email`` in mail newer than ``after_uid``."""
+    def find_link(self, account_email: str, after_uid: int, host: str = CLAUDE_AI_HOST) -> str | None:
+        """Newest ``host`` magic link for ``account_email`` in mail newer than ``after_uid``."""
         for uid in reversed(self._uids(f"UID {after_uid + 1}:*")):
             if uid <= after_uid:  # "N:*" always returns the last message
                 continue
             raw = self._fetch(uid)
             if raw is None or not from_anthropic(raw):
                 continue
-            link = pick_link(message_links(raw), account_email)
+            link = pick_link(message_links(raw, host), account_email)
             if link:
                 return link
         return None
@@ -313,16 +322,17 @@ def wait_for_link(
     out=lambda _m: None,
     clock=time.monotonic,
     sleep=time.sleep,
+    host: str = CLAUDE_AI_HOST,
 ) -> str | None:
-    """Poll every source until one holds the link; None when ``timeout_s``
-    runs out, ``stop()`` turns true or every source has failed."""
+    """Poll every source until one holds the ``host`` link; None when
+    ``timeout_s`` runs out, ``stop()`` turns true or every source has failed."""
     live = list(zip(sources, snapshots))
     deadline = clock() + timeout_s
     while live and not stop():
         for pair in list(live):
             source, snap = pair
             try:
-                link = source.find_link(account_email, snap)
+                link = source.find_link(account_email, snap, host=host)
             except InboxError as e:
                 out(f"Login inbox {source.address}: {e} — no longer watching it.")
                 live.remove(pair)

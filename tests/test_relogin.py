@@ -164,7 +164,7 @@ class _Source:
     def snapshot(self):
         return set()
 
-    def find_link(self, email, snap):
+    def find_link(self, email, snap, host="claude.ai"):
         return self.links.pop(0) if self.links else None
 
     def close(self):

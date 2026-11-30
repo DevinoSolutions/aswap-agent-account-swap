@@ -72,6 +72,7 @@ DOC_PATTERNS = (
     "sequence.json",
     "weekly_anchors.json",
     "billing_sessions.json",
+    "console_sessions.json",
     "settings.json",
     "autoswitch_state.json",
     "codex_autoswitch_state.json",
