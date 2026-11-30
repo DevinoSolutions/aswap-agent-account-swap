@@ -318,6 +318,29 @@ def _request(
     return parse_response(status, body, path, posted=post is not None)
 
 
+_ERROR_CODE = re.compile(r"^[a-z0-9_]{1,64}$")
+
+
+def error_code(body: str) -> str | None:
+    """The machine code of an error answer (``missing_client_attestation``),
+    when it has one. Only an identifier is kept, never free text, so nothing
+    the server echoed back can reach a message."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    err = data.get("error") if isinstance(data.get("error"), dict) else {}
+    detail = data.get("detail") if isinstance(data.get("detail"), dict) else {}
+    details = err.get("details") if isinstance(err.get("details"), dict) else {}
+    for value in (details.get("error_code"), detail.get("error_code"), data.get("error_code"),
+                  err.get("code"), data.get("code"), err.get("type")):
+        if isinstance(value, str) and _ERROR_CODE.match(value):
+            return value
+    return None
+
+
 def parse_response(status: int, body: str, path: str, *, posted: bool = False, site: str = "claude.ai") -> object:
     """A web-session response as data, or the error it means.
 
@@ -333,7 +356,8 @@ def parse_response(status: int, body: str, path: str, *, posted: bool = False, s
             raise PermissionDenied(f"{site} refused access ({status})")
         if status in (401, 403):
             raise SessionExpired(f"{site} session rejected ({status})")
-        raise BillingSessionError(f"{site} HTTP {status}")
+        code = error_code(body)
+        raise BillingSessionError(f"{site} HTTP {status}" + (f" ({code})" if code else ""))
     if posted and not body.strip():
         return {}
     try:

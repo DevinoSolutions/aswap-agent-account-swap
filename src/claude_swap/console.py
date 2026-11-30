@@ -34,6 +34,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -54,7 +55,6 @@ LOGIN_PACE_S = 20.0
 _LINK_STATE = "/api/quirky-lollipop/link-state?organization_uuid={org}&include_candidates={cand}"
 _LINK = "/api/quirky-lollipop/link?organization_uuid={org}"
 _KEYS = "/api/console/organizations/{org}/api_keys?limit=1000&order=desc&include_archived=false"
-_KEY_CREATE = "/api/console/organizations/{org}/workspaces/{ws}/api_keys"
 _KEY_UPDATE = "/api/console/organizations/{org}/workspaces/{ws}/api_keys/{key}"
 
 
@@ -352,16 +352,245 @@ def read_org(session_key: str, org: dict) -> ConsoleOrg:
     )
 
 
-def create_key(session_key: str, org_uuid: str, name: str, workspace: str = "default") -> dict:
-    """POST what the Console's "Create key" sends; the answer carries ``raw_key``.
-
-    The page adds a ``client_attestation`` only when it has minted one; a
-    Console that insists answers ``missing_client_attestation``.
-    """
-    data = _request(_KEY_CREATE.format(org=org_uuid, ws=workspace), session_key, post={"name": name})
-    if not isinstance(data, dict) or not isinstance(data.get("raw_key"), str):
+def parse_created_key(payload: object) -> dict:
+    """The Console's answer to "Create key": the key record with ``raw_key``."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("raw_key"), str) or not payload["raw_key"]:
         raise ConsoleError("the Console created no key (no raw_key in its answer)")
-    return data
+    return payload
+
+
+# "Create key" is accepted only with a client attestation the page mints
+# from its own browser check: a direct POST answers 400
+# ``missing_client_attestation`` (2026-11-30). So a key is made through the
+# page itself, in aswap's Console browser profile: the dialog is filled and
+# submitted, and the key is read from the answer to the page's own request.
+_CLICK_TARGET_JS = (
+    "(([sel, text]) => { const els = [...document.querySelectorAll(sel)]"
+    ".filter(e => (e.textContent || '').includes(text));"
+    " for (const e of els) { const r = e.getBoundingClientRect();"
+    "   if (r.width > 0 && r.height > 0 && !e.disabled) return [r.x + r.width / 2, r.y + r.height / 2]; }"
+    " return null; })"
+)
+_CHALLENGE_JS = (
+    "[...document.querySelectorAll('iframe')].some(f => /hcaptcha.*frame=challenge/i.test(f.src || '')"
+    " && f.getBoundingClientRect().width > 100 && getComputedStyle(f).visibility !== 'hidden')"
+)
+_ORG_IN_PATH = re.compile(r"/organizations/([0-9a-f-]{36})/")
+
+
+async def _nd_click(tab, selector: str, text: str, timeout_s: float) -> None:
+    """A real mouse click on the first visible, enabled ``selector`` holding ``text``.
+
+    The target must sit still for two polls in a row: a dialog that is still animating
+    in reports a moving box, and a click aimed at it lands on the backdrop (which closes it).
+    """
+    import asyncio
+
+    from nodriver import cdp
+
+    deadline = time.monotonic() + timeout_s
+    last = None
+    while True:
+        found = await tab.evaluate(f"JSON.stringify({_CLICK_TARGET_JS}({json.dumps([selector, text])}))")
+        spot = json.loads(found) if isinstance(found, str) else None
+        if isinstance(spot, list) and len(spot) == 2:
+            if spot == last:
+                break
+            last = spot
+        else:
+            last = None
+        if time.monotonic() > deadline:
+            raise ConsoleError(f"the Console page showed no '{text}' to press")
+        await asyncio.sleep(0.4)
+    for kind in ("mousePressed", "mouseReleased"):
+        await tab.send(cdp.input_.dispatch_mouse_event(
+            type_=kind, x=spot[0], y=spot[1], button=cdp.input_.MouseButton.LEFT, click_count=1,
+        ))
+
+
+async def _nd_spot(tab, selector: str, timeout_s: float) -> list[float] | None:
+    """The centre of the first visible ``selector``, waiting up to ``timeout_s``."""
+    import asyncio
+
+    js = (
+        "JSON.stringify((() => { for (const e of document.querySelectorAll(" + json.dumps(selector) + ")) {"
+        " const r = e.getBoundingClientRect();"
+        " if (r.width > 0 && r.height > 0) return [r.x + r.width / 2, r.y + r.height / 2]; }"
+        " return null; })())"
+    )
+    deadline = time.monotonic() + timeout_s
+    last = None
+    while True:
+        found = await tab.evaluate(js)
+        spot = json.loads(found) if isinstance(found, str) else None
+        if isinstance(spot, list) and len(spot) == 2 and spot == last:
+            return spot
+        last = spot
+        if time.monotonic() > deadline:
+            return None
+        await asyncio.sleep(0.4)
+
+
+async def _nd_fill(tab, selector: str, text: str) -> None:
+    """Type ``text`` into the first visible ``selector`` the way a person would.
+
+    A mouse click focuses the field and ``insertText`` types into it. If the page did not
+    take it (focus moved elsewhere), the value goes in through the native setter plus an
+    ``input`` event, which React-controlled fields accept as typing.
+    """
+    import asyncio
+
+    from nodriver import cdp
+
+    spot = await _nd_spot(tab, selector, 15)
+    if not spot:
+        raise ConsoleError("the Console's Create key dialog showed no name field")
+    for kind in ("mousePressed", "mouseReleased"):
+        await tab.send(cdp.input_.dispatch_mouse_event(
+            type_=kind, x=spot[0], y=spot[1], button=cdp.input_.MouseButton.LEFT, click_count=1,
+        ))
+    await asyncio.sleep(0.3)
+    await tab.send(cdp.input_.insert_text(text))
+    value_js = (
+        "JSON.stringify((() => { const e = document.querySelector(" + json.dumps(selector) + ");"
+        " return e ? e.value : null; })())"
+    )
+    got = await tab.evaluate(value_js)
+    if isinstance(got, str) and json.loads(got) == text:
+        return
+    await tab.evaluate(
+        "(() => { const e = document.querySelector(" + json.dumps(selector) + "); if (!e) return;"
+        " Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, " + json.dumps(text) + ");"
+        " e.dispatchEvent(new Event('input', { bubbles: true })); })()"
+    )
+    got = await tab.evaluate(value_js)
+    if not (isinstance(got, str) and json.loads(got) == text):
+        raise ConsoleError("the Console's Create key dialog did not take the key name")
+
+
+def _is_create_request(method: str, url: str) -> bool:
+    return method == "POST" and "/api/console/organizations/" in url and url.split("?")[0].endswith("/api_keys")
+
+
+async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str, other_orgs: set[str],
+                         name: str, chrome: str | None, timeout_s: float) -> dict:
+    import asyncio
+    import base64
+    import contextlib
+    import urllib.parse
+
+    import nodriver
+    from nodriver import cdp
+
+    base = endpoints.console_base()
+    profile = console_site().profile(root, email)
+    profile.mkdir(parents=True, exist_ok=True)
+    browser = await nodriver.start(
+        user_data_dir=str(profile), browser_executable_path=str(bs.find_chrome(chrome)),
+        browser_args=["--no-first-run", "--no-default-browser-check"],
+    )
+    try:
+        await browser.cookies.set_all([cdp.network.CookieParam(
+            name="sessionKey", value=session_key, domain=urllib.parse.urlsplit(base).hostname or "",
+            path="/", secure=base.startswith("https"), http_only=True,
+            same_site=cdp.network.CookieSameSite.LAX,
+            expires=cdp.network.TimeSinceEpoch(time.time() + 30 * 86400),
+        )])
+        tab = await browser.get("about:blank")
+        seen_orgs: set[str] = set()
+        post: dict = {}
+
+        async def on_request(ev) -> None:
+            url = ev.request.url
+            if not url.startswith(base):
+                return
+            hit = _ORG_IN_PATH.search(url)
+            if hit and ev.request.method == "GET":
+                seen_orgs.add(hit.group(1))
+
+        async def on_paused(ev) -> None:
+            # Fetch holds each matching response until we continue it, so the one-time key
+            # in the create answer can always be read (Network.getResponseBody may have
+            # already dropped it by the time the request finishes).
+            try:
+                if _is_create_request(ev.request.method, ev.request.url) and not post.get("done"):
+                    entry = {"url": ev.request.url, "status": ev.response_status_code or 0}
+                    try:
+                        raw, encoded = await tab.send(cdp.fetch.get_response_body(request_id=ev.request_id))
+                        entry["body"] = base64.b64decode(raw).decode("utf-8") if encoded else raw
+                    except Exception:  # noqa: BLE001 - reported below as an unreadable answer
+                        entry["body"] = None
+                    post.update(entry, done=True)
+            finally:
+                with contextlib.suppress(Exception):
+                    await tab.send(cdp.fetch.continue_request(request_id=ev.request_id))
+
+        tab.add_handler(cdp.network.RequestWillBeSent, on_request)
+        tab.add_handler(cdp.fetch.RequestPaused, on_paused)
+        await tab.send(cdp.network.enable())
+        await tab.get(base + "/settings/keys")
+        # A page in a background window lays its buttons out zero-sized.
+        await tab.send(cdp.page.bring_to_front())
+        await tab.send(cdp.emulation.set_focus_emulation_enabled(enabled=True))
+        try:
+            await tab.send(cdp.page.set_web_lifecycle_state(state="active"))
+        except Exception:  # noqa: BLE001 - older Chrome: the two calls above suffice
+            pass
+        # Hold only the key-create answer (enabled after the page load, which Fetch does
+        # not survive across the cross-site navigation).
+        await tab.send(cdp.fetch.enable(patterns=[cdp.fetch.RequestPattern(
+            url_pattern="*/api/console/organizations/*/api_keys*",
+            request_stage=cdp.fetch.RequestStage.RESPONSE,
+        )]))
+        await _nd_click(tab, "button", "Create key", 45)
+        if org_uuid not in seen_orgs or seen_orgs & other_orgs:
+            raise ConsoleError(
+                "the Console opened on another organization; switch it to "
+                f"{org_uuid} in the Console once, then run this again"
+            )
+        # The name input is the dialog's only field with a placeholder ("my-dev-key"); it has
+        # no type attribute, and the other inputs are the pickers' 1px hidden combobox inputs.
+        name_field = "[role=dialog] input[placeholder]"
+        await _nd_click(tab, "[role=dialog] button", "Continue with an API key", 15)
+        await _nd_fill(tab, name_field, name)
+        await _nd_click(tab, "[role=dialog] button[type=submit]", "Create key", 15)
+        deadline = time.monotonic() + timeout_s
+        challenge = 0
+        while not post.get("done"):
+            if time.monotonic() > deadline:
+                raise ConsoleError(f"the Console did not answer the key request within {int(timeout_s)}s")
+            shown = await tab.evaluate(f"String({_CHALLENGE_JS})")
+            challenge = challenge + 1 if shown == "true" else 0
+            if challenge >= 3:
+                raise bs.LoginWall(bs.WALL_CAPTCHA, "the Console is asking for a human check (captcha)")
+            await asyncio.sleep(0.5)
+        status = post.get("status") or 0
+        body = post.get("body")
+        if body is None:
+            raise ConsoleError(
+                f"the Console answered the key request (HTTP {status or '?'}) but its answer could "
+                f"not be read; a key named {name!r} may exist without its secret: delete it with "
+                f"aswap console revoke-key"
+            )
+        if status >= 400:
+            code = bs.error_code(body)
+            raise ConsoleError(f"the Console refused the key ({post.get('status')}{', ' + code if code else ''})")
+        made = parse_created_key(json.loads(body))
+        if org_uuid not in post.get("url", ""):
+            made["wrongOrg"] = True
+        return made
+    finally:
+        await bs._nd_stop(browser)
+
+
+def create_key(root: Path, email: str, session_key: str, org_uuid: str, name: str, *,
+               other_orgs: set[str] | None = None, chrome: str | None = None,
+               timeout_s: float = 90.0) -> dict:
+    """Create an API key ``name`` in ``org_uuid`` through the Console's own
+    "Create key" dialog. The answer holds ``raw_key``: never print it."""
+    return bs._nd_run(_nd_create_key(
+        root, email, session_key, org_uuid, set(other_orgs or ()), name, chrome, timeout_s,
+    ))
 
 
 def archive_key(session_key: str, org_uuid: str, key_id: str, workspace: str = "default") -> object:
@@ -529,7 +758,7 @@ def _print_account(a: AccountConsole) -> None:
         pay = "none" if not org.payment_methods else str(org.payment_methods)
         bal = "?" if org.balance_usd is None else f"${org.balance_usd:.2f}"
         print(f"     Console org {org.name} ({org.uuid[:8]}): balance {bal}, payment methods {pay}, "
-              f"auto-reload {org.auto_reload or '?'}")
+              f"auto-reload {org.auto_reload or 'not set'}")
         for g in org.grants:
             print(f"       {g.name}: ${g.remaining_usd:.2f} of ${g.granted_usd:.2f}, "
                   f"expires {_utc(g.expires_at)}, granted {_utc(g.granted_at)}")
@@ -643,7 +872,9 @@ def _create_key(sw, args) -> None:
     cl_key = _claude_session(sw, email, org)
     credit = fetch_credit_link(cl_key, org) if cl_key and org else None
     target = _pick_org(orgs, args.org, credit)
-    made = create_key(key, target["uuid"], args.name)
+    others = {o["uuid"] for o in api_orgs(orgs)} - {target["uuid"]}
+    made = create_key(sw.backup_dir, email, key, target["uuid"], args.name,
+                      other_orgs=others, chrome=args.chrome)
     raw = made.pop("raw_key")
     try:
         write_key_file(out, raw)
@@ -654,7 +885,10 @@ def _create_key(sw, args) -> None:
               f"delete it: aswap console revoke-key {num} {made.get('id')} --yes")
         raise
     print(accent(f"  {num}: {email}  created key {args.name} in {target.get('name')} ({target['uuid'][:8]})"))
-    print(f"     id {made.get('id')}  last4 {raw[-4:]}  sha8 {key_fingerprint(raw)}  -> {out}")
+    expires = _utc(_str(made.get("expires_at"))) if made.get("expires_at") else "never"
+    print(f"     id {made.get('id')}  last4 {raw[-4:]}  sha8 {key_fingerprint(raw)}  expires {expires}  -> {out}")
+    if made.get("wrongOrg"):
+        error(f"Warning: the Console put it in another org than {target['uuid']}: check it, or revoke it")
 
 
 def _revoke_key(sw, args) -> None:

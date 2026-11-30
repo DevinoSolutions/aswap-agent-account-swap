@@ -171,18 +171,29 @@ class TestConsoleHttp:
         assert org.keys[0].last4 == "cgAA"
         assert all(s["body"] is None for s in seen), "status only reads"
 
-    def test_create_key_sends_what_the_page_sends(self, monkeypatch):
-        seen: list = []
-        _serve(monkeypatch, {f"/api/console/organizations/{API_ORG}/workspaces/default/api_keys":
-                             (200, {"id": "apikey_9", "raw_key": "sk-ant-api03-SECRET-wxyz"})}, seen)
-        made = cs.create_key("sk", API_ORG, "orf-aswap-test")
-        assert seen[0]["body"] == {"name": "orf-aswap-test"}
-        assert made["id"] == "apikey_9"
+    def test_a_created_key_must_carry_its_value(self):
+        assert cs.parse_created_key({"id": "k", "raw_key": "sk-x"})["id"] == "k"
+        for bad in ({"id": "k"}, {"raw_key": ""}, None):
+            with pytest.raises(cs.ConsoleError, match="no raw_key"):
+                cs.parse_created_key(bad)
 
-    def test_create_key_without_a_key_in_the_answer_fails(self, monkeypatch):
-        _serve(monkeypatch, {"/workspaces/default/api_keys": (200, {"id": "x"})}, [])
-        with pytest.raises(cs.ConsoleError, match="no raw_key"):
-            cs.create_key("sk", API_ORG, "n")
+    def test_only_the_key_create_request_is_watched(self):
+        base = f"https://platform.claude.com/api/console/organizations/{API_ORG}"
+        assert cs._is_create_request("POST", base + "/api_keys")
+        assert cs._is_create_request("POST", base + "/workspaces/default/api_keys")
+        assert not cs._is_create_request("GET", base + "/api_keys?limit=1000")
+        assert not cs._is_create_request("POST", base + "/workspaces/default/api_keys/apikey_1")
+
+    def test_a_direct_create_is_refused_without_attestation(self):
+        body = json.dumps({"type": "error", "error": {"type": "invalid_request_error",
+                           "details": {"error_code": "missing_client_attestation"}}})
+        assert bs.error_code(body) == "missing_client_attestation"
+        with pytest.raises(bs.BillingSessionError, match="missing_client_attestation"):
+            bs.parse_response(400, body, "/x", site="Claude Console")
+
+    def test_error_codes_never_carry_free_text(self):
+        assert bs.error_code('{"error": {"type": "Some free text with spaces"}}') is None
+        assert bs.error_code("<html>") is None
 
     def test_archive_key_is_the_pages_delete(self, monkeypatch):
         seen: list = []
