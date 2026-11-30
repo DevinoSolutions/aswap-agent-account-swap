@@ -1097,9 +1097,9 @@ def console_command(argv: list[str]) -> None:
     p.add_argument("--no-login", action="store_true",
                    help="never sign in to the Console; accounts without a session say so")
     p.add_argument("--chrome", metavar="PATH")
-    p = sub.add_parser("login", help="sign in to the Console hands-free and store the session")
-    p.add_argument("account", metavar="NUM|EMAIL")
-    p.add_argument("--auto", action="store_true", help="read the sign-in link from the login mailboxes")
+    p = sub.add_parser("login", help="(removed) use: aswap login <NUM> -c")
+    p.add_argument("account", nargs="?", metavar="NUM|EMAIL")
+    p.add_argument("--auto", action="store_true")
     p.add_argument("--chrome", metavar="PATH")
     p.add_argument("--timeout", type=float, default=LOGIN_TIMEOUT_S)
     p = sub.add_parser("create-key", help="create an API key; it goes only to --out")
@@ -1122,16 +1122,19 @@ def console_command(argv: list[str]) -> None:
     p.add_argument("--yes", action="store_true", help="send it (without: show the request only)")
     args = parser.parse_args(argv)
     if args.action is None:
-        parser.error("a subcommand is required: status, login, create-key, revoke-key, link-credit")
+        parser.error("a subcommand is required: status, create-key, revoke-key, link-credit")
+    if args.action == "login":
+        error("Error: `aswap console login` is removed. Use: aswap login <NUM> -c")
+        sys.exit(1)
     try:
         sw = _switcher(args.debug)
-        {"status": _status, "login": _login, "create-key": _create_key,
+        {"status": _status, "create-key": _create_key,
          "revoke-key": _revoke_key, "link-credit": _link_credit}[args.action](sw, args)
     except bs.LoginWall as e:
         error(f"Error: Console sign-in stopped ({e.kind}): {e}")
         sys.exit(1)
     except bs.SessionExpired as e:
-        error(f"Error: {e}: aswap console login N --auto (Console) or aswap login N --auto (claude.ai)")
+        error(f"Error: {e}: aswap login N --auto -c (claude.ai + Console) or aswap login N --auto (claude.ai only)")
         sys.exit(1)
     except bs.BillingSessionError as e:
         error(f"Error: {e}")

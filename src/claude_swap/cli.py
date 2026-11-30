@@ -2139,9 +2139,25 @@ def main() -> None:
     if argv and argv[0] == "login":
         # `aswap login` is the friendly spelling of `aswap billing login`:
         # capture a claude.ai session and mint a CC OAuth token in one step.
+        # -c/--console: also do the Console login afterwards.
+        console_flag = any(a in ("-c", "--console") for a in argv[1:])
+        login_argv = [a for a in argv[1:] if a not in ("-c", "--console")]
         from claude_swap.billing_cli import billing_command
 
-        billing_command(["login", *argv[1:]])
+        billing_command(["login", *login_argv])
+        if console_flag:
+            acct = next((a for a in login_argv if not a.startswith("-")), None)
+            if acct:
+                from claude_swap.console import _login as console_login, _switcher as console_switcher
+                import argparse as _ap
+
+                _cargs = _ap.Namespace(account=acct, auto=True, chrome=None, timeout=120, debug=False)
+                console_login(console_switcher(False), _cargs)
+        return
+    if argv and argv[0] == "open":
+        from claude_swap.open_browser import open_command
+
+        open_command(argv[1:])
         return
     if argv and argv[0] == "token":
         from claude_swap.token_push import token_command
