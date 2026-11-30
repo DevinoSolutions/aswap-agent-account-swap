@@ -1259,6 +1259,29 @@ class UsageStore:
 
         self._mutate(identities, plans.keys(), apply)
 
+    def clear_backoff(
+        self, nums: Iterable[str], identities: dict[str, Identity]
+    ) -> None:
+        """Make slots fetch-eligible now: drop the failure count and backoff.
+
+        For an account paid again after a lapse (owner report 2026-11-30:
+        super@ was re-bought at 07:41, yet auto ranked it last at 07:52
+        because the 403/429 streak from its lapse held it in backoff until
+        08:01 with no usage reading). That streak says nothing about the new
+        plan. The dead-token quarantine is a separate verdict and stays
+        (``clear_dead_token`` lifts it)."""
+        nums = list(nums)
+        if not nums:
+            return
+
+        def apply(_num: str, row: dict) -> None:
+            row["consecutiveFailures"] = 0
+            row["lastError"] = None
+            row["backoffUntil"] = None
+            row["nextPollAt"] = None
+
+        self._mutate(identities, nums, apply)
+
     def clear_dead_token(
         self, nums: Iterable[str], identities: dict[str, Identity]
     ) -> None:

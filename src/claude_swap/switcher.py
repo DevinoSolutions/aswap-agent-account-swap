@@ -495,7 +495,8 @@ class ClaudeAccountSwitcher:
         # Rate-limit gate answers (gate.py), next to the usage they qualify.
         self._gate_store = gate.GateStore(self.backup_dir / "cache")
         self._billing = BillingCache(
-            self.backup_dir / "cache", sessions=self._sessions, anchors=self._anchors
+            self.backup_dir / "cache", sessions=self._sessions, anchors=self._anchors,
+            on_resubscribed=self._on_resubscribed,
         )
         self._session_billing_scan_at = float("-inf")
         # (settings mtime, (threshold, models)) — see _poll_policy_inputs.
@@ -2687,6 +2688,13 @@ class ClaudeAccountSwitcher:
                 self._billing.expire(identity)  # drop the cached "canceled"
         except Exception:
             self._logger.debug("lapse tracking failed", exc_info=True)
+        try:
+            if isinstance(usage.get("five_hour"), dict):
+                self._anchors.note_five_hour(identity, True)
+            elif oauth.has_no_five_hour(usage):
+                self._anchors.note_five_hour(identity, False)
+        except Exception:
+            self._logger.debug("5h-limit tracking failed", exc_info=True)
         window = usage.get("seven_day")
         resets_at = window.get("resets_at") if isinstance(window, dict) else None
         if not resets_at:
@@ -2704,6 +2712,15 @@ class ClaudeAccountSwitcher:
             resets_at,
             slot=int(num) if str(num).isdigit() else None,
             tier=tier,
+        )
+
+    def _on_resubscribed(self, num: str, email: str, org: str) -> None:
+        """BillingCache hook: a lapsed slot is paid again. Its usage backoff
+        was earned while lapsed (403s, then 429s), so drop it and read the
+        account's usage on the next pass; auto ranks an unread account last."""
+        self._usage_store.clear_backoff([str(num)], {str(num): (email, org or "")})
+        self._logger.info(
+            "Account %s (%s) paid again: usage backoff cleared, reading it next pass", num, email
         )
 
     def _observe_forbidden(self, num: str, identity: tuple[str, str]) -> None:

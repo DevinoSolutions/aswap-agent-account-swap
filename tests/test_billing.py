@@ -742,6 +742,55 @@ class TestLapseVerdictFlip:
         assert "subscribed again" not in caplog.text and "lapsed" not in caplog.text
 
 
+class TestResubscribedHook:
+    """2026-11-30: super@ was paid again at 07:41 but auto ranked it last at
+    07:52 (usage still backed off from the lapse). The flip must tell the
+    owner of the usage backoff, once, after the rows are saved."""
+
+    def _cache(self, tmp_path, hook, **row):
+        cache = billing.BillingCache(tmp_path, clock=_Clock(), on_resubscribed=hook)
+        cache._save({"1": {"email": "a@example.com", "organizationUuid": "org-1",
+                           "nextCheckAt": 9e12, **row}})
+        return cache
+
+    def test_check_tiers_calls_hook_on_revival(self, tmp_path, monkeypatch, no_stagger):
+        monkeypatch.setattr(oauth, "request_profile_data", lambda tok: _profile("default_claude_max_5x"))
+        seen = []
+        cache = self._cache(tmp_path, lambda *a: seen.append(a),
+                            subscriptionStatus="canceled", rateLimitTier="default_claude_ai")
+        cache.check_tiers([_info(1)])
+        assert seen == [("1", "a@example.com", "org-1")]
+
+    def test_refresh_calls_hook_on_revival(self, tmp_path, monkeypatch, no_stagger):
+        monkeypatch.setattr(oauth, "request_profile_data", lambda tok: _profile("default_claude_max_20x"))
+        seen = []
+        cache = self._cache(tmp_path, lambda *a: seen.append(a),
+                            subscriptionStatus="canceled", rateLimitTier="default_claude_max_20x")
+        cache.refresh([_info(1)], force=True)
+        assert seen == [("1", "a@example.com", "org-1")]
+
+    def test_no_hook_without_a_revival(self, tmp_path, monkeypatch, no_stagger):
+        monkeypatch.setattr(
+            oauth, "request_profile_data",
+            lambda tok: _profile("default_claude_max_5x", status="canceled"),
+        )
+        seen = []
+        cache = self._cache(tmp_path, lambda *a: seen.append(a),
+                            subscriptionStatus="active", rateLimitTier="default_claude_max_5x")
+        cache.check_tiers([_info(1)])
+        assert seen == []
+
+    def test_a_failing_hook_never_breaks_the_read(self, tmp_path, monkeypatch, no_stagger):
+        monkeypatch.setattr(oauth, "request_profile_data", lambda tok: _profile("default_claude_max_5x"))
+
+        def boom(*_a):
+            raise RuntimeError("hook")
+
+        cache = self._cache(tmp_path, boom, subscriptionStatus="canceled",
+                            rateLimitTier="default_claude_ai")
+        cache.check_tiers([_info(1)])
+        assert not billing.looks_lapsed(cache._load()["1"])
+
 class TestClaimPlanChecks:
     """Which lapsed rows are due a cheap profile re-read, claimed across
     processes through the cache row itself (``planCheckedAt``)."""

@@ -1281,6 +1281,25 @@ class TestDeadTokenQuarantine:
         assert entry.backoff_until is None
 
 
+    def test_clear_backoff_makes_a_lapsed_account_fetchable_now(self, store, clock):
+        # The lapse-era streak: 403s, then a 429 with an hour's ask.
+        for _ in range(5):
+            store.record({"1": FetchRecord(error="http-403")}, IDENT)
+        store.record({"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, IDENT)
+        assert store.entries(IDENT)["1"].in_backoff(clock.now)
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+        store.clear_backoff(["1"], IDENT)
+        entry = store.entries(IDENT)["1"]
+        assert not entry.in_backoff(clock.now)
+        assert entry.consecutive_failures == 0
+        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+    def test_clear_backoff_keeps_the_dead_token_quarantine(self, store):
+        store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+        store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+        store.clear_backoff(["1"], IDENT)
+        assert store.entries(IDENT)["1"].token_dead()
+
 class TestReserve:
     """Atomic fetch reservation: eligibility re-checked under the lock."""
 

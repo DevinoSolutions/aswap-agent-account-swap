@@ -560,11 +560,25 @@ class BillingCache:
     weekly-anchor memory (``anchors``) so a removed account keeps them.
     """
 
-    def __init__(self, cache_dir: Path, clock=time.time, sessions=None, anchors=None) -> None:
+    def __init__(
+        self, cache_dir: Path, clock=time.time, sessions=None, anchors=None, on_resubscribed=None
+    ) -> None:
         self.path = Path(cache_dir) / "billing.json"
         self.clock = clock
         self.sessions = sessions
         self.anchors = anchors
+        # Called as on_resubscribed(num, email, org) after a read flips a
+        # slot from lapsed to paid, once the rows are saved (never raises).
+        self.on_resubscribed = on_resubscribed
+
+    def _notify_resubscribed(self, slots: list[tuple[str, str, str]]) -> None:
+        if self.on_resubscribed is None:
+            return
+        for num, email, org in slots:
+            try:
+                self.on_resubscribed(num, email, org)
+            except Exception:
+                _logger.debug("resubscribe hook failed for account %s", num, exc_info=True)
 
     def _load(self) -> dict[str, dict]:
         try:
@@ -702,6 +716,7 @@ class BillingCache:
 
         rows = self._load()  # re-read: keep other writers' rows for other slots
         now = self.clock()
+        resubscribed: list[tuple[str, str, str]] = []
         for num, result in results.items():
             email, org, _token, _session_key = due[num]
             identity = (email, org)
@@ -731,7 +746,8 @@ class BillingCache:
                 row["source"] = "estimate"
             ok = exact is not None or result["profile"] is not None
             if ok:
-                _log_lapse_change(num, email, before, row)
+                if _log_lapse_change(num, email, before, row):
+                    resubscribed.append((num, email, org))
                 _log_cancel_change(num, email, before, row)
                 ttl = EXACT_TTL_S if exact is not None else SUCCESS_TTL_S
                 status = row.get("subscriptionStatus")
@@ -773,6 +789,7 @@ class BillingCache:
             self._save(rows)
         except OSError as e:
             _logger.debug("Billing cache write failed: %r", e)
+        self._notify_resubscribed(resubscribed)
 
     def check_tiers(self, accounts_info: list[tuple]) -> dict[str, dict]:
         """Each slot's plan tier, read live from the profile now (no TTL).
@@ -797,6 +814,7 @@ class BillingCache:
         results = _run_parallel(fetch, list(slots.items())) if slots else []
         rows = self._load()
         out: dict[str, dict] = {}
+        resubscribed: list[tuple[str, str, str]] = []
         for num, fields, err in results:
             email, org, _token = slots[num]
             previous = rows.get(num) if self._matches(rows.get(num), email, org) else None
@@ -812,13 +830,15 @@ class BillingCache:
                 ):
                     row["nextCheckAt"] = 0
                 row.update(fields)
-                _log_lapse_change(num, email, previous, row)
+                if _log_lapse_change(num, email, previous, row):
+                    resubscribed.append((num, email, org))
                 rows[num] = row
             out[num] = entry
         try:
             self._save(rows)
         except OSError as e:
             _logger.debug("Billing cache write failed: %r", e)
+        self._notify_resubscribed(resubscribed)
         return out
 
     def claim_plan_checks(
@@ -925,20 +945,22 @@ def _log_cancel_change(num: str, email: str, before: dict | None, after: dict) -
         _logger.info("📅 Account %s (%s): no longer cancelling", num, email)
 
 
-def _log_lapse_change(num: str, email: str, before: dict | None, after: dict) -> None:
-    """One INFO line when a fetch flips the lapsed verdict, either way."""
+def _log_lapse_change(num: str, email: str, before: dict | None, after: dict) -> bool:
+    """One INFO line when a fetch flips the lapsed verdict, either way.
+    True when the slot is paid again (lapsed before, not now)."""
     if not before or looks_lapsed(before) == looks_lapsed(after):
-        return
+        return False
     if looks_lapsed(after):
         status = after.get("subscriptionStatus")
         if status is None or status in _RENEWING_STATUSES:
             status = "free plan"
         _logger.info("Account %s (%s) subscription lapsed: %s", num, email, status.replace("_", " "))
-    else:
-        _logger.info(
-            "Account %s (%s) is subscribed again: %s",
-            num, email, _tier_name(after.get("rateLimitTier")),
-        )
+        return False
+    _logger.info(
+        "Account %s (%s) is subscribed again: %s",
+        num, email, _tier_name(after.get("rateLimitTier")),
+    )
+    return True
 
 
 def _usable_access_token(credentials: str) -> str | None:
