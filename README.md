@@ -354,6 +354,10 @@ aswap tui                       # Interactive dashboard (also: bare `aswap`)
 aswap watch                     # Dashboard, opened on the live watch page
 aswap upgrade                   # Upgrade aswap to the latest version
 aswap purge                     # Remove all aswap data
+aswap open 3                    # Open claude.ai signed in as account 3
+aswap open 3 --url /design      # Open Claude Design
+aswap open 3 -c                 # Also open the Claude Console
+aswap login 5 --auto -c         # Login + also sign into the Console
 ```
 
 ### Account numbers
