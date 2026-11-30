@@ -427,3 +427,35 @@ class TestViews:
     def test_no_row_no_view(self):
         assert wa.weekly_view(None) is None
         assert wa.weekly_text(None) is None
+
+
+class TestFiveHour:
+    def test_records_and_shows_five_hour_window(self, tmp_path):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt("2026-10-10T12:00:00").timestamp()))
+        store.observe(ID, "2026-10-15T10:00:00+00:00", slot=24, tier=X20)
+        assert "5h" not in wa.weekly_text(wa.weekly_view(store.get(ID)))  # unknown: nothing claimed
+        store.note_five_hour(ID, False)
+        view = wa.weekly_view(store.get(ID))
+        assert view["fiveHour"]["has"] is False
+        assert "· no 5h limit" in wa.weekly_text(view)
+        store.note_five_hour(ID, True)
+        assert wa.weekly_view(store.get(ID))["fiveHour"]["has"] is True
+        assert "· 5h limit" in wa.weekly_text(wa.weekly_view(store.get(ID)))
+
+    def test_same_reading_does_not_rewrite_every_poll(self, tmp_path):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt("2026-10-10T12:00:00").timestamp()))
+        store.note_five_hour(ID, False)
+        first = store.get(ID)["fiveHour"]["seenAt"]
+        store.clock.t += 60
+        store.note_five_hour(ID, False)
+        assert store.get(ID)["fiveHour"]["seenAt"] == first
+
+    def test_merge_keeps_latest_reading(self, tmp_path):
+        a = wa.WeeklyAnchorStore(tmp_path / "a", clock=FakeClock(_dt("2026-10-10T12:00:00").timestamp()))
+        b = wa.WeeklyAnchorStore(tmp_path / "b", clock=FakeClock(_dt("2026-10-11T12:00:00").timestamp()))
+        for store in (a, b):
+            store.observe(ID, "2026-10-15T10:00:00+00:00", slot=24, tier=X20)
+        a.note_five_hour(ID, True)
+        b.note_five_hour(ID, False)
+        a.merge_rows(b.rows())
+        assert a.get(ID)["fiveHour"]["has"] is False

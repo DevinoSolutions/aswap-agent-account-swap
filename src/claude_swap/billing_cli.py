@@ -479,6 +479,7 @@ def _plan(sw, args) -> None:
             "resetsUsed": live_resets_used(row),
             "resetsHeld": held_resets(row)[0] if state != "active" else [],
             "resetsHeldText": held_resets_text(row) if state != "active" else None,
+            "fiveHour": wa.five_hour_view(row),
         }
         if renewal is not None:
             item["renewal"] = {
@@ -504,6 +505,11 @@ def _plan(sw, args) -> None:
             print(f"     best: {when:%a %b %d %H:%M} local -> {r['quotas']} quotas (windows h: {r['windowsHours']})")
             if r.get("resetsHeldText"):
                 print(f"     resets it may bring back: {r['resetsHeldText']}")
+            five = r.get("fiveHour")
+            if five:
+                seen = datetime.fromisoformat(five["seenAt"]).astimezone() if five.get("seenAt") else None
+                when = f" (last seen {seen:%b %d} while paid)" if seen else ""
+                print(f"     5h limit: {'yes' if five['has'] else 'none, weekly limit only'}{when}")
             used = resets_used_text({"resetsUsed": r.get("resetsUsed")})
             if used:
                 print(dimmed(f"     resets already used (gone if brought back before they expire): {used}"))

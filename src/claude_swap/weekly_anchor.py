@@ -485,6 +485,26 @@ class WeeklyAnchorStore:
         """Record (or with ``when=None`` clear) a cancel made by hand."""
         self._update(identity, {"cancelledAt": when})
 
+    def note_five_hour(self, identity: Identity, has: bool) -> None:
+        """Remember whether the account's plan has a 5-hour window (owner ask
+        2026-11-29: some accounts have one, some only weekly limits). Only a
+        paid plan's usage reading answers this, so the last one is kept for
+        when the plan lapses. Saves on a change, else refreshes ``seenAt``
+        at most every ``_LAST_SEEN_REFRESH_S``."""
+        now = self.clock()
+        key = identity_key(identity)
+        with self._lock():
+            rows = self.rows()
+            row = rows.get(key)
+            if row is None:
+                row = rows[key] = _new_row(identity)
+            old = row.get("fiveHour") if isinstance(row.get("fiveHour"), dict) else None
+            seen = _parse(old.get("seenAt")) if old else None
+            if old is not None and old.get("has") is has and seen is not None and now - seen.timestamp() <= _LAST_SEEN_REFRESH_S:
+                return
+            row["fiveHour"] = {"has": bool(has), "seenAt": _iso(now)}
+            self._save(rows)
+
     def note_resets_held(self, identity: Identity, resets: list[dict]) -> None:
         """Remember the unspent limit resets claude.ai listed while the plan
         was paid (owner ask 2026-11-29). claude.ai stops listing them once the
@@ -652,6 +672,9 @@ def _merge_row(mine: dict, theirs: dict) -> dict:
     cancels = [r["cancelledAt"] for r in (mine, theirs) if isinstance(r.get("cancelledAt"), str)]
     if cancels:  # the latest recorded cancel wins, whichever machine saw it
         merged["cancelledAt"] = max(cancels, key=lambda v: _parse(v) or datetime.min.replace(tzinfo=timezone.utc))
+    fives = [r["fiveHour"] for r in (mine, theirs) if isinstance(r.get("fiveHour"), dict)]
+    if fives:  # the latest reading wins, whichever machine made it
+        merged["fiveHour"] = max(fives, key=lambda h: str(h.get("seenAt") or ""))
     helds = [r["resetsHeld"] for r in (mine, theirs) if isinstance(r.get("resetsHeld"), dict)]
     if helds:  # the latest paid-plan reading wins, whichever machine made it
         merged["resetsHeld"] = max(helds, key=lambda h: str(h.get("seenAt") or ""))
@@ -840,17 +863,35 @@ def weekly_view(row: dict | None, now: datetime | None = None) -> dict | None:
         for name, b in (row.get("tiers") or {}).items()
         if _valid_anchor(b.get("anchor"))
     }
+    five = five_hour_view(row)
     return {
         "tier": row.get("tier"),
         "anchor": block["anchor"],
         "nextAt": next_occurrence(block["anchor"], now).isoformat(),
         "moved": bool(block.get("moved")),
         "tiers": tiers,
+        **({"fiveHour": five} if five else {}),
     }
 
 
+def five_hour_view(row: dict | None) -> dict | None:
+    """``{"has": bool, "seenAt": iso}``: whether the plan had a 5-hour
+    window at its last usage reading (``note_five_hour``), or None."""
+    five = (row or {}).get("fiveHour")
+    if isinstance(five, dict) and isinstance(five.get("has"), bool):
+        return {"has": five["has"], "seenAt": five.get("seenAt")}
+    return None
+
+
+def five_hour_text(five: dict | None) -> str | None:
+    """``no 5h limit`` / ``5h limit``: the plan's last known 5-hour window."""
+    if not five:
+        return None
+    return "5h limit" if five.get("has") else "no 5h limit"
+
+
 def weekly_text(view: dict | None) -> str | None:
-    """``Thu 19:00 · 20x  [5x: Wed 01:00]``, in local time."""
+    """``Thu 19:00 · 20x · no 5h limit  [5x: Wed 01:00]``, in local time."""
     if not view:
         return None
     text = anchor_label(view["anchor"])
@@ -859,6 +900,9 @@ def weekly_text(view: dict | None) -> str | None:
         text += f" · {tier_label(tier)}"
     if view.get("moved"):
         text += " · moved"
+    five = five_hour_text(view.get("fiveHour"))
+    if five:
+        text += f" · {five}"
     others = [
         f"{tier_label(name)}: {anchor_label(t['anchor'])}"
         for name, t in (view.get("tiers") or {}).items()
