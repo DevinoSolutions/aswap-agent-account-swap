@@ -67,13 +67,18 @@ def _cdp_set_cookie(
     same_site: str = "Lax",
 ) -> None:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    conn.request("GET", "/json/version")
-    info = json.loads(conn.getresponse().read())
-    ws_url = info["webSocketDebuggerUrl"]
+    conn.request("GET", "/json")
+    tabs = json.loads(conn.getresponse().read())
+    ws_url = tabs[0]["webSocketDebuggerUrl"] if tabs else None
+    if not ws_url:
+        raise CaptureError("no tab found for CDP cookie injection")
+    conn.close()
 
     import websocket
 
     ws = websocket.create_connection(ws_url, timeout=10)
+    ws.send(json.dumps({"id": 0, "method": "Network.enable", "params": {}}))
+    ws.recv()
     msg = {
         "id": 1,
         "method": "Network.setCookie",
