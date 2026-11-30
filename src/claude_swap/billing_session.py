@@ -1298,6 +1298,8 @@ class _WallWatch:
             return  # navigating; look again next poll
         seen = seen if isinstance(seen, str) else ""
         self.count = self.count + 1 if seen and seen == self.kind else (1 if seen else 0)
+        if seen != self.kind:
+            self._captcha_attempted = False
         self.kind = seen
         if seen and self.count >= self.ticks:
             if seen == "captcha" and not self._captcha_attempted:
