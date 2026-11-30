@@ -11,8 +11,8 @@ Two sides, each read with the session aswap keeps for it:
 - **the Claude Console** (``platform.claude.com``, a Console session of its
   own, ``console_sessions.json``): what the org actually holds. A claude.ai
   session is refused on every Console org (403 ``permission_error``,
-  measured 2026-11-30), so ``aswap console login N --auto`` signs in to the
-  Console the way ``aswap login N --auto`` signs in to claude.ai: the email
+  measured 2026-11-30), so ``aswap login N -c`` (or ``--console-only``) signs
+  in to the Console the way ``aswap login N --auto`` signs in to claude.ai: the email
   is entered, the magic link is read from the login mailboxes and opened in
   aswap's own browser, and the session is stored. Credit grants (name,
   remaining, granted, expiry), claimable offers, payment methods, auto-reload
@@ -697,7 +697,7 @@ def _console_orgs(root: Path, email: str, *, auto_login: bool, chrome=None, out=
             key = None
     if not auto_login:
         why = "no session" if row is None else "session expired"
-        return None, f"{why} (aswap console login {email} --auto)"
+        return None, f"{why} (aswap login {email} -c)"
     key = login(root, email, chrome=chrome, out=out)
     return key, fetch_console_orgs(key)
 
@@ -746,7 +746,7 @@ def _read_account(sw, num: str, email: str, org: str, *, console: bool, auto_log
         acct.console = f"sign-in stopped: {e.kind}: {e}"
         return acct
     except bs.SessionExpired:
-        acct.console = f"Console session expired (aswap console login {num} --auto)"
+        acct.console = f"Console session expired (aswap login {num} -c)"
         return acct
     except (bs.BillingSessionError, FileNotFoundError) as e:
         acct.console = str(e) if not isinstance(e, FileNotFoundError) else "not found"
@@ -762,7 +762,7 @@ def _read_account(sw, num: str, email: str, org: str, *, console: bool, auto_log
         acct.orgs = [read_org(ckey, o) for o in found]
     except bs.SessionExpired:
         session_store(sw.backup_dir).mark(_identity(email), "expired")
-        acct.console = f"Console session expired (aswap console login {num} --auto)"
+        acct.console = f"Console session expired (aswap login {num} -c)"
         return acct
     except (bs.BillingSessionError, FileNotFoundError) as e:
         acct.console = str(e) if not isinstance(e, FileNotFoundError) else "not found"
@@ -1074,7 +1074,7 @@ def _link_credit(sw, args) -> None:
 def _login(sw, args) -> None:
     num, email, _org = sw.resolve_account(args.account)
     if not args.auto:
-        raise ConsoleError("the Console sign-in is hands-free only: aswap console login N --auto")
+        raise ConsoleError("the Console sign-in is hands-free only: aswap login N -c")
     if not inbox.load_sources(sw.backup_dir):
         raise ConsoleError("no login mailbox is connected (aswap inbox add ...)")
     print(f"Account-{num}: {accent(email)}")
