@@ -19,7 +19,9 @@ import base64
 import json
 import logging
 import os
+import pathlib
 import struct
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -30,6 +32,35 @@ CAPTCHA_MARKERS = ("arkoselabs", "funcaptcha", "data-arkose")
 
 _UPAPI_BASE = os.environ.get("UPAPI_API_BASE", "https://api.upapi.io")
 _UPAPI_KEY = os.environ.get("UPAPI_API_KEY", "")
+
+_EVIDENCE_DIR = pathlib.Path.home() / ".aswap" / "captcha-evidence"
+
+
+def _save_evidence(
+    tag: str,
+    *,
+    frame_png: bytes | None = None,
+    atom_response: dict | None = None,
+    page_png: bytes | None = None,
+) -> pathlib.Path | None:
+    """Save captcha evidence to ~/.aswap/captcha-evidence/<ts>/."""
+    try:
+        ts = time.strftime("%Y%m%dT%H%M%S")
+        d = _EVIDENCE_DIR / ts
+        d.mkdir(parents=True, exist_ok=True)
+        if frame_png:
+            (d / f"frame-{tag}.png").write_bytes(frame_png)
+        if atom_response:
+            (d / f"atom-{tag}.json").write_text(
+                json.dumps(atom_response, indent=2), encoding="utf-8",
+            )
+        if page_png:
+            (d / f"page-{tag}.png").write_bytes(page_png)
+        return d
+    except OSError:
+        _log.debug("evidence save failed", exc_info=True)
+        return None
+
 
 _IFRAME_SELECTORS = [
     'iframe[src*="arkoselabs"]',
@@ -207,12 +238,17 @@ async def _solve_loop(
             f" instruction={instruction[:50]!r}"
         )
 
+        _save_evidence(f"r{attempt}-before", frame_png=screenshot)
+
         try:
             result = await asyncio.to_thread(_call_atom, img_b64, instruction, w, h)
         except RuntimeError as e:
             _log.warning("captcha atom failed: %s", e)
+            _save_evidence(f"r{attempt}-error", atom_response={"error": str(e)})
             await pw_page.wait_for_timeout(2000)
             continue
+
+        _save_evidence(f"r{attempt}-response", atom_response=result)
 
         click_x = result.get("clickX")
         click_y = result.get("clickY")
@@ -247,6 +283,10 @@ async def _solve_loop(
 
         if not await _has_captcha(pw_page):
             rounds_solved += 1
+            page_shot = await pw_page.screenshot()
+            ev = _save_evidence(f"r{attempt}-solved", page_png=page_shot)
+            if ev:
+                _log.info("captcha evidence saved to %s", ev)
             out(f"  captcha solved after {rounds_solved} round(s)")
             return True
 
@@ -258,6 +298,8 @@ async def _solve_loop(
 
         await pw_page.wait_for_timeout(1000)
 
+    page_shot = await pw_page.screenshot()
+    _save_evidence("unsolved", page_png=page_shot)
     out(f"  captcha not solved after {max_rounds} attempts")
     return False
 
