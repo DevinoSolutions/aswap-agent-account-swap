@@ -459,3 +459,63 @@ class TestFiveHour:
         b.note_five_hour(ID, False)
         a.merge_rows(b.rows())
         assert a.get(ID)["fiveHour"]["has"] is False
+
+
+class TestCarryover:
+    """Owner 2026-11-30: a plan bought back before the weekly window that was
+    running when it lapsed has ended comes back with that week's usage still
+    spent. Derived on each call from stored readings, never cached."""
+
+    def _lapsed(self, tmp_path, *, seen, resets, ended, lapse_seen=None):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt(seen).timestamp()))
+        store.observe(ID, resets, slot=3, tier=X20)
+        store.note_subscription(ID, "active", ended, slot=3)
+        store.clock.t = _dt(lapse_seen or ended[:19]).timestamp()
+        store.note_subscription(ID, "canceled", None, slot=3)
+        return store.get(ID)
+
+    def test_window_seen_while_paid_carries_over_until_it_ends(self, tmp_path):
+        row = self._lapsed(tmp_path, seen="2026-11-26T23:01:00", resets="2026-12-03T23:00:00+00:00",
+                           ended="2026-11-28T21:28:59+00:00")
+        c = wa.carryover(row, _dt("2026-11-30T18:00:00"))
+        assert c["until"] == _dt("2026-12-03T23:00:00")
+        assert c["basis"] == "seen" and c["ready"] is False
+        # Nothing stored flips: the same row reads as ready once that time passes.
+        assert wa.carryover(row, _dt("2026-12-03T23:00:01"))["ready"] is True
+
+    def test_window_that_ended_before_the_lapse_is_ready(self, tmp_path):
+        row = self._lapsed(tmp_path, seen="2026-11-18T20:06:00", resets="2026-11-25T20:00:00+00:00",
+                           ended="2026-11-19T20:12:19+00:00")
+        c = wa.carryover(row, _dt("2026-11-30T18:00:00"))
+        assert c["ready"] is True and c["until"] == _dt("2026-11-25T20:00:00")
+
+    def test_plan_ending_after_the_last_seen_window_is_estimated_from_the_anchor(self, tmp_path):
+        # Last reading's window ended Nov 18; the plan ran to Nov 21 unseen
+        # (no reading on this PC), so the window open then ends Nov 25.
+        row = self._lapsed(tmp_path, seen="2026-11-11T20:01:00", resets="2026-11-18T20:00:00+00:00",
+                           ended="2026-11-21T10:00:00+00:00")
+        c = wa.carryover(row, _dt("2026-11-22T12:00:00"))
+        assert c["until"] == _dt("2026-11-25T20:00:00")
+        assert c["basis"] == "estimated" and c["ready"] is False
+
+    def test_ending_plan_uses_the_given_end(self, tmp_path):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt("2026-11-25T21:01:00").timestamp()))
+        store.observe(ID, "2026-12-02T21:00:00+00:00", slot=16, tier=X20)
+        row = store.get(ID)
+        c = wa.carryover(row, _dt("2026-11-30T12:00:00"), ended_at=_dt("2026-11-30T20:27:58"))
+        assert c["until"] == _dt("2026-12-02T21:00:00") and c["basis"] == "seen"
+
+    def test_lapse_since_stands_in_for_an_unknown_plan_end(self, tmp_path):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt("2026-11-26T23:01:00").timestamp()))
+        store.observe(ID, "2026-12-03T23:00:00+00:00", slot=3, tier=X20)
+        store.clock.t = _dt("2026-11-29T01:03:00").timestamp()
+        store.note_forbidden(ID, slot=3)
+        c = wa.carryover(store.get(ID), _dt("2026-11-30T18:00:00"))
+        assert c["until"] == _dt("2026-12-03T23:00:00") and c["ready"] is False
+
+    def test_paid_account_or_no_readings_has_no_carryover(self, tmp_path):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt("2026-11-26T23:01:00").timestamp()))
+        store.observe(ID, "2026-12-03T23:00:00+00:00", slot=3, tier=X20)
+        assert wa.carryover(store.get(ID), _dt("2026-11-30T18:00:00")) is None  # still paid
+        assert wa.carryover(None, _dt("2026-11-30T18:00:00")) is None
+        assert wa.carryover(wa._new_row(ID), _dt("2026-11-30T18:00:00")) is None
