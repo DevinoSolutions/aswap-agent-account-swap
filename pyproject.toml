@@ -37,6 +37,7 @@ classifiers = [
 
 [project.optional-dependencies]
 menubar = ["rumps>=0.4.0"]
+captcha = ["playwright>=1.40"]
 
 [project.urls]
 Homepage = "https://github.com/DevinoSolutions/aswap-agent-account-swap"

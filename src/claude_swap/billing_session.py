@@ -1317,12 +1317,16 @@ async def _try_solve_captcha(tab) -> bool:
     """Attempt to solve a FunCaptcha via the upAPI atom. Returns True on success."""
     try:
         from claude_swap.captcha_solver import solve_funcaptcha_on_nd_tab
-        return await solve_funcaptcha_on_nd_tab(tab, out=print)
     except ImportError:
-        print("  captcha solver not available (playwright not installed)")
+        print(
+            "\n  ⚠️  CAPTCHA DETECTED but solver unavailable: playwright not installed.\n"
+            "  Install with: uv pip install 'aswap[captcha]'\n"
+        )
         return False
+    try:
+        return await solve_funcaptcha_on_nd_tab(tab, out=print)
     except Exception as e:
-        print(f"  captcha solver error: {type(e).__name__}: {e}")
+        print(f"\n  ⚠️  CAPTCHA SOLVER FAILED: {type(e).__name__}: {e}\n")
         return False
 
 
