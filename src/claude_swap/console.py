@@ -426,7 +426,8 @@ def _console_orgs(root: Path, email: str, *, auto_login: bool, chrome=None, out=
             store.mark(_identity(email), "expired")
             key = None
     if not auto_login:
-        return None, "no session" if row is None else "session expired"
+        why = "no session" if row is None else "session expired"
+        return None, f"{why} (aswap console login {email} --auto)"
     key = login(root, email, chrome=chrome, out=out)
     return key, fetch_console_orgs(key)
 
@@ -629,7 +630,7 @@ def _session_for(sw, email: str, args) -> tuple[str, list[dict]]:
     key, orgs = _console_orgs(sw.backup_dir, email, auto_login=not args.no_login,
                               chrome=getattr(args, "chrome", None))
     if key is None:
-        raise ConsoleError(f"{orgs}: aswap console login {email} --auto")
+        raise ConsoleError(f"{email}: {orgs}")
     return key, orgs
 
 
