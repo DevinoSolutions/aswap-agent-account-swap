@@ -11,6 +11,7 @@ dependencies = [
     # fallback and the legacy purge sweep no-ops when it's absent.
     "keyring>=25.0.0; sys_platform == 'win32'",
     "nodriver>=0.50.99",
+    "playwright>=1.40",
     "textual>=8.2.8,<9",
     "truststore>=0.10.5",
     "websocket-client>=1.8",
@@ -37,7 +38,6 @@ classifiers = [
 
 [project.optional-dependencies]
 menubar = ["rumps>=0.4.0"]
-captcha = ["playwright>=1.40"]
 
 [project.urls]
 Homepage = "https://github.com/DevinoSolutions/aswap-agent-account-swap"
