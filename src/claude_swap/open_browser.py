@@ -119,9 +119,16 @@ def open_command(argv: list[str]) -> None:
         print(f"Error: Account-{account_num} ({email}) is disabled.", file=sys.stderr)
         sys.exit(1)
 
-    weekly = sw._usage_store.get_weekly(email) if hasattr(sw, "_usage_store") else None
-    if weekly and weekly.get("pct", 0) >= 100:
-        print(f"Warning: Account-{account_num} ({email}) is at 100% weekly usage.", file=sys.stderr)
+    try:
+        identities = {account_num: (email, org_uuid)}
+        usage_row = sw._usage_store.get(account_num, identities) if hasattr(sw, "_usage_store") else None
+        if usage_row:
+            seven_day = usage_row.get("seven_day") or {}
+            pct = seven_day.get("percentUsed", 0) if isinstance(seven_day, dict) else 0
+            if pct >= 100:
+                print(f"Warning: Account-{account_num} ({email}) is at {pct}% weekly usage.", file=sys.stderr)
+    except Exception:  # noqa: BLE001, S110
+        pass
 
     root = sw.backup_dir
     store = SessionStore(root)
@@ -139,10 +146,10 @@ def open_command(argv: list[str]) -> None:
             sys.exit(1)
 
     login_profile = profile_dir(root, email)
-    open_prof = _open_profile_dir(root, email)
-
-    if login_profile.is_dir():
-        _copy_session_cookie(login_profile, open_prof)
+    if not login_profile.is_dir():
+        print(f"Error: no browser profile for {email}. Run: aswap login {account_num} --auto", file=sys.stderr)
+        sys.exit(1)
+    open_prof = login_profile
 
     target_url = _CLAUDE_AI
     if args.url:
