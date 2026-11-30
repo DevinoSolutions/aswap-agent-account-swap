@@ -463,7 +463,14 @@ def _plan(sw, args) -> None:
                 continue
         else:
             state = "lapsed"
-        plan = wa.resub_plan(anchor, now, args.min_window_hours)
+        carry = None
+        if state in ("lapsed", "ending", "removed"):
+            ends = _parse_ts((view or {}).get("endsAt")) if state == "ending" else None
+            carry = wa.carryover(row, now, ended_at=ends)
+        # Bought back before the lapsed week runs out, the account returns
+        # with that week spent: plan the purchase from when it is ready.
+        start = carry["until"] if carry and not carry["ready"] else now
+        plan = wa.resub_plan(anchor, start, args.min_window_hours)
         item = {
             "email": row["email"],
             "slot": num or row.get("lastSlot"),
@@ -480,6 +487,9 @@ def _plan(sw, args) -> None:
             "resetsHeld": held_resets(row)[0] if state != "active" else [],
             "resetsHeldText": held_resets_text(row) if state != "active" else None,
             "fiveHour": wa.five_hour_view(row),
+            "carryover": (
+                {**carry, "until": carry["until"].isoformat()} if carry else None
+            ),
         }
         if renewal is not None:
             item["renewal"] = {
@@ -501,7 +511,15 @@ def _plan(sw, args) -> None:
         print(f"  {r['slot']}: {r['email']}  [{r['state']}, {wa.tier_label(wa.normalize_tier(r['tier']))}]  weekly reset {r['anchorLocal']}")
         if r["state"] not in ("active", "disabled"):
             when =datetime.fromisoformat(r["recommendedAt"]).astimezone()
-            print(f"     buy now -> {r['quotasIfNow']} weekly quotas (next reset in {r['nextResetInHours']}h)")
+            carry = r.get("carryover")
+            if carry and not carry["ready"]:
+                until = datetime.fromisoformat(carry["until"]).astimezone()
+                how = "" if carry["basis"] == "seen" else ", estimated from its weekly reset"
+                lead = "if it lapses, its" if r["state"] == "ending" else "its"
+                print(accent(f"     wait: {lead} last paid week runs until {until:%a %b %d %H:%M} local{how};"
+                           " bought back before then it returns with that week's usage"))
+            else:
+                print(f"     buy now -> {r['quotasIfNow']} weekly quotas (next reset in {r['nextResetInHours']}h)")
             print(f"     best: {when:%a %b %d %H:%M} local -> {r['quotas']} quotas (windows h: {r['windowsHours']})")
             if r.get("resetsHeldText"):
                 print(f"     resets it may bring back: {r['resetsHeldText']}")

@@ -890,6 +890,50 @@ def five_hour_text(five: dict | None) -> str | None:
     return "5h limit" if five.get("has") else "no 5h limit"
 
 
+def carryover(row: dict | None, now: datetime, ended_at: datetime | None = None) -> dict | None:
+    """When the weekly window that was open as the plan ended runs out.
+
+    Owner 2026-11-30: an account bought back before that window ends comes
+    back with that week's usage still spent, so buy it back after ``until``.
+    Derived on every call from facts the row already keeps (the weekly
+    windows seen while paid, the plan end, the first lapsed reading), so it
+    can never go stale. ``ended_at`` overrides the plan end (an account
+    still paid that ends soon); without it only lapsed rows answer.
+
+    ``basis`` is "seen" when a reading taken while paid showed that window,
+    "estimated" when the plan outlived the last window seen and the end
+    comes from the weekly schedule instead. None: no lapse, or no readings.
+    """
+    if not row:
+        return None
+    if ended_at is None:
+        if not _lapsed_state(row):
+            return None
+        lapse = row.get("lapse") if isinstance(row.get("lapse"), dict) else {}
+        end = _parse(row.get("lastSubscriptionEnd"))
+        since = _parse(lapse.get("since"))
+        # The recorded period end can be a renewal from an older reading:
+        # never later than the first lapsed reading.
+        if end is None or (since is not None and end > since):
+            end = since
+    else:
+        end = ended_at.astimezone(timezone.utc)
+    last = None
+    for block in (row.get("tiers") or {}).values():
+        for obs in block.get("observations") or []:
+            seen, resets = _parse(obs.get("seenAt")), _parse(obs.get("resetsAt"))
+            if seen and resets and (last is None or seen > last[0]):
+                last = (seen, resets)
+    if last is not None and (end is None or end <= last[1]):
+        until, basis = last[1], "seen"
+    else:
+        anchor = current_anchor(row)
+        if anchor is None or end is None:
+            return None
+        until, basis = next_occurrence(anchor, end), "estimated"
+    return {"until": until, "basis": basis, "ready": until <= now.astimezone(timezone.utc)}
+
+
 def weekly_text(view: dict | None) -> str | None:
     """``Thu 19:00 · 20x · no 5h limit  [5x: Wed 01:00]``, in local time."""
     if not view:
