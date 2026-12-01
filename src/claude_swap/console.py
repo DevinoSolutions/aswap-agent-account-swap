@@ -1087,11 +1087,11 @@ def dpapi_encrypt_key(raw_key: str, name: str) -> Path:
     The file is user-only (DPAPI is per-user already, the ACL prevents other
     users from even reading the ciphertext). Never overwrites an existing file.
     """
-    if os.name != "nt":
-        raise ConsoleError("DPAPI encryption is only available on Windows")
     dest = _DPAPI_DIR / f"{name}.dpapi"
     if dest.exists():
         raise ConsoleError(f"{dest} exists; pick a different --dpapi name")
+    if os.name != "nt":
+        raise ConsoleError("DPAPI encryption is only available on Windows")
     _DPAPI_DIR.mkdir(parents=True, exist_ok=True)
     escaped_dest = str(dest).replace("'", "''")
     done = subprocess.run(
