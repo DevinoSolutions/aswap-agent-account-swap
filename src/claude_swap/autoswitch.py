@@ -246,6 +246,14 @@ LANDING_BURN_WINDOW_S = 30 * 60.0
 # account, soonest-expiring first, down to its last point.
 DRAIN_MIN_USE_S = 30.0
 
+# Owner rule 2026-11-30, refining the one above: a 5-hour window makes an
+# account slow to drain (it blocks for hours at a time), so accounts that have
+# one are used first whenever they have room. An account with no 5-hour window
+# (weekly limit only) can be emptied in one go, so it waits until its weekly
+# quota perishes within this long, and from then on it goes first.
+NO_5H_DRAIN_WINDOW_S = 16 * 3600.0
+WEEK_S = 7 * 86400.0
+
 # Switch below the threshold when the active account would reach 100% within
 # this long at the current burn rate. Only a sudden burst can trip it: at a
 # steady pace the live reading reaches the threshold first, and that (or a
@@ -1022,6 +1030,22 @@ def _perishable_ts(
     return ts
 
 
+def _drain_order_ts(
+    inputs: dict[str, dict], num: str, usage: dict | str | None, now: float
+) -> float | None:
+    """``_perishable_ts`` as consume-first ORDERS accounts. See
+    NO_5H_DRAIN_WINDOW_S: an account with no 5-hour window waits behind
+    every account that has one, until its quota perishes within that window,
+    when it goes ahead of them all. Shifting by a whole week keeps the order
+    inside each group and never overlaps the others, since no weekly reset
+    is more than a week away. Ordering only: anything that needs the real
+    time (the CVP release) reads ``_perishable_ts``."""
+    ts = _perishable_ts(inputs, num, usage, now)
+    if ts is None or not (isinstance(usage, dict) and usage.get("no_five_hour")):
+        return ts
+    return ts - WEEK_S if ts - now <= NO_5H_DRAIN_WINDOW_S else ts + WEEK_S
+
+
 def strategy_key(
     consume_first: bool, perish_ts: float | None, headroom: float, cap: float
 ) -> tuple:
@@ -1071,7 +1095,7 @@ def priority_order(
             return (3,)
         if num in rank:
             return (0, rank[num])
-        perish_ts = _perishable_ts(perish, num, usage.get(num), now) if consume_first else None
+        perish_ts = _drain_order_ts(perish, num, usage.get(num), now) if consume_first else None
         # A last point cannot be timed (edge.py): auto takes one only as an
         # escape, after every account with real room.
         last_point = h <= 100.0 - edge.LAST_POINT_PCT
@@ -3183,7 +3207,7 @@ class AutoSwitchEngine:
         # end before its weekly reset loses its quota at the end instead.
         perish = self._perish_inputs(now) if consume_first else {}
         active_reset_ts = (
-            _perishable_ts(perish, current, usage.get(current), now)
+            _drain_order_ts(perish, current, usage.get(current), now)
             if consume_first
             else None
         )
@@ -3268,7 +3292,7 @@ class AutoSwitchEngine:
             if num == no_return:
                 continue  # the account we just left; see _no_return_account
             reset_ts = (
-                _perishable_ts(perish, num, usage.get(num), now) if consume_first else None
+                _drain_order_ts(perish, num, usage.get(num), now) if consume_first else None
             )
             recovery_ts = (
                 _binding_recovery_ts(usage.get(num), self._models, now)

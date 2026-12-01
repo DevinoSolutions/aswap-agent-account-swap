@@ -68,3 +68,46 @@ class TestTiers:
 
     def test_slot_order_breaks_full_ties(self):
         assert _order({"3": 50.0, "1": 50.0, "2": 50.0}) == ["3", "1", "2"]
+
+
+class TestNoFiveHourAccountsWait:
+    """Owner 2026-11-30: accounts with a 5-hour window are drained first; one
+    with only a weekly limit waits until its quota perishes within 16 hours,
+    then goes ahead of them all."""
+
+    HOUR = 3600.0
+
+    def _run(self, hours_20x):
+        from claude_swap.autoswitch import priority_order
+
+        usage = {
+            "5a": {"five_hour": {"pct": 10.0}},
+            "5b": {"five_hour": {"pct": 10.0}},
+            "20": {"no_five_hour": True},
+        }
+        perish = {
+            "5a": {"anchorNext": NOW + 3 * DAY},
+            "5b": {"anchorNext": NOW + 2 * self.HOUR},
+            "20": {"anchorNext": NOW + hours_20x * self.HOUR},
+        }
+        return priority_order(
+            list(usage), consume_first=True, usage=usage,
+            headroom={n: 80.0 for n in usage}, perish=perish, caps={}, priority=[],
+            threshold=90.0, unusable=set(), now=NOW,
+        )
+
+    def test_it_waits_behind_every_five_hour_account_even_resetting_sooner(self):
+        assert self._run(28) == ["5b", "5a", "20"]
+
+    def test_inside_sixteen_hours_it_goes_first(self):
+        assert self._run(16) == ["20", "5b", "5a"]
+        assert self._run(16.1) == ["5b", "5a", "20"]
+
+    def test_a_plan_ending_inside_the_window_counts(self):
+        from claude_swap.autoswitch import _drain_order_ts, _perishable_ts
+
+        perish = {"20": {"anchorNext": NOW + 3 * DAY, "endsAt": NOW + 5 * self.HOUR}}
+        usage = {"no_five_hour": True}
+        assert _drain_order_ts(perish, "20", usage, NOW) < NOW
+        # The real time is untouched for everything that is not ordering.
+        assert _perishable_ts(perish, "20", usage, NOW) == NOW + 5 * self.HOUR
