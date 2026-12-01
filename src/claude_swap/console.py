@@ -44,7 +44,7 @@ from pathlib import Path
 
 from claude_swap import billing_session as bs
 from claude_swap import endpoints, inbox
-from claude_swap.printer import accent, dimmed, error, muted
+from claude_swap.printer import accent, dimmed, error, muted, warning
 
 FILE_NAME = "console_sessions.json"
 SITE_NAME = "Claude Console"
@@ -783,6 +783,33 @@ def _utc(iso: str | None) -> str:
     return dt.strftime("%Y-%m-%d %H:%MZ")
 
 
+def expiry_hours(iso: str | None) -> float | None:
+    """Hours until ``iso`` expires (negative = already expired); ``None`` when unparseable."""
+    from datetime import datetime, timezone
+
+    if not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return None
+    return (dt - datetime.now(timezone.utc)).total_seconds() / 3600
+
+
+def expiry_warning(grant: CreditGrant) -> str | None:
+    """A warning tag when a grant's credit expires soon or is already gone."""
+    h = expiry_hours(grant.expires_at)
+    if h is None:
+        return None
+    if h <= 0:
+        return "EXPIRED"
+    if h <= 8:
+        return f"CRITICAL: {h:.0f}h left"
+    if h <= 24:
+        return f"WARNING: {h:.0f}h left"
+    return None
+
+
 def _credit_text(c: CreditLink | None, err: str | None) -> str:
     if c is None:
         return f"unknown ({err})" if err else "unknown"
@@ -817,14 +844,109 @@ def _print_account(a: AccountConsole) -> None:
         print(f"     Console org {org.name} ({org.uuid[:8]}): balance {bal}, payment methods {pay}, "
               f"auto-reload {org.auto_reload or 'not set'}")
         for g in org.grants:
-            print(f"       {g.name}: ${g.remaining_usd:.2f} of ${g.granted_usd:.2f}, "
-                  f"expires {_utc(g.expires_at)}, granted {_utc(g.granted_at)}")
+            warn = expiry_warning(g)
+            line = (f"       {g.name}: ${g.remaining_usd:.2f} of ${g.granted_usd:.2f}, "
+                    f"expires {_utc(g.expires_at)}, granted {_utc(g.granted_at)}")
+            if warn:
+                line += f"  ** {warn} **"
+                if warn.startswith(("EXPIRED", "CRITICAL")):
+                    error(line)
+                else:
+                    warning(line)
+            else:
+                print(line)
         if not org.grants:
             print(dimmed("       no credit"))
         for name in org.offers:
             print(accent(f"       claimable offer: {name}"))
         for k in org.keys:
             print(dimmed(f"       key {k.name} …{k.last4 or '????'}  {k.status}  created {_utc(k.created_at)}"))
+
+
+def _time_left(hours: float | None) -> str:
+    if hours is None:
+        return "?"
+    if hours <= 0:
+        return "expired"
+    if hours < 1:
+        return f"{hours * 60:.0f}m"
+    if hours < 48:
+        return f"{hours:.0f}h"
+    return f"{hours / 24:.0f}d"
+
+
+def _credit_dashboard(sw, args) -> None:
+    """Focused credit-and-key view: only accounts with credit or keys, with expiry flags."""
+    rows: list[AccountConsole] = []
+    named = bool(args.accounts)
+    logins = 0
+    walls: list[str] = []
+    no_login = args.no_login
+    for num, email, org in _accounts(sw, args.accounts):
+        has_console = session_store(sw.backup_dir).get(_identity(email)) is not None
+        acct = _read_account(sw, num, email, org, console=False, auto_login=False)
+        read_console = named or has_console or (acct.credit is not None and acct.credit.status == "linked")
+        if read_console:
+            if logins and not has_console and not no_login:
+                time.sleep(LOGIN_PACE_S)
+            acct = _read_account(sw, num, email, org, console=True,
+                                 auto_login=not no_login, chrome=args.chrome,
+                                 out=(lambda m: None) if args.json else print, walls=walls)
+            logins += 0 if has_console else 1
+            if not no_login and bs.WALL_STOPS_RUN.intersection(walls):
+                no_login = True
+                if not args.json:
+                    error("  Console sign-ins stopped for this run (a human check appeared)")
+        has_credit = acct.console == "ok" and any(g for o in acct.orgs for g in o.grants)
+        has_keys = acct.console == "ok" and any(k for o in acct.orgs for k in o.keys)
+        if named or has_credit or has_keys:
+            rows.append(acct)
+    if args.json:
+        print(json.dumps({"accounts": [r.to_dict() for r in rows]}, indent=2))
+        return
+    if not rows:
+        print(dimmed("  No accounts with credit or keys."))
+        return
+    warnings_list: list[str] = []
+    total_credit = 0.0
+    total_keys = 0
+    for a in rows:
+        print(f"  #{a.number}  {accent(a.email)}  {muted(a.plan or 'no plan')}")
+        if a.console != "ok":
+            print(dimmed(f"      Console: {a.console}"))
+            continue
+        for org in a.orgs:
+            if not org.grants and not org.keys:
+                continue
+            for g in org.grants:
+                total_credit += g.remaining_usd
+                h = expiry_hours(g.expires_at)
+                left = _time_left(h)
+                warn = expiry_warning(g)
+                line = f"      ${g.remaining_usd:.2f} {g.name}  expires {_utc(g.expires_at)} ({left})"
+                if warn:
+                    line += f"  ** {warn} **"
+                    warnings_list.append(f"#{a.number} {a.email}: {warn} — ${g.remaining_usd:.2f} {g.name}")
+                    if warn.startswith(("EXPIRED", "CRITICAL")):
+                        error(line)
+                    else:
+                        warning(line)
+                else:
+                    print(line)
+            for name in org.offers:
+                print(accent(f"      claimable: {name}"))
+            if org.keys:
+                keys_line = "      keys: " + ", ".join(
+                    f"{k.name} …{k.last4 or '????'}" for k in org.keys
+                )
+                total_keys += len(org.keys)
+                print(dimmed(keys_line))
+    print()
+    print(f"  Total: ${total_credit:.2f} across {len(rows)} accounts, {total_keys} keys")
+    if warnings_list:
+        print()
+        for w in warnings_list:
+            error(f"  {w}")
 
 
 def _accounts(sw, wanted: list[str]) -> list[tuple[str, str, str]]:
@@ -956,6 +1078,38 @@ def key_fingerprint(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:8]
 
 
+_DPAPI_DIR = Path(r"C:\devino-creds\secrets")
+
+
+def dpapi_encrypt_key(raw_key: str, name: str) -> Path:
+    """Encrypt ``raw_key`` with Windows DPAPI and write to ``C:\\devino-creds\\secrets\\<name>.dpapi``.
+
+    The file is user-only (DPAPI is per-user already, the ACL prevents other
+    users from even reading the ciphertext). Never overwrites an existing file.
+    """
+    if os.name != "nt":
+        raise ConsoleError("DPAPI encryption is only available on Windows")
+    dest = _DPAPI_DIR / f"{name}.dpapi"
+    if dest.exists():
+        raise ConsoleError(f"{dest} exists; pick a different --dpapi name")
+    _DPAPI_DIR.mkdir(parents=True, exist_ok=True)
+    escaped_dest = str(dest).replace("'", "''")
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         "Add-Type -AssemblyName System.Security; "
+         "$b = [System.Text.Encoding]::UTF8.GetBytes($input); "
+         "$enc = [System.Security.Cryptography.ProtectedData]::"
+         "Protect($b, $null, 'CurrentUser'); "
+         f"[IO.File]::WriteAllBytes('{escaped_dest}', $enc)"],
+        input=raw_key, capture_output=True, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if done.returncode != 0 or not dest.exists():
+        raise ConsoleError(f"DPAPI encrypt failed: {done.stderr.strip()}")
+    _restrict_to_user(dest)
+    return dest
+
+
 def _session_for(sw, email: str, args) -> tuple[str, list[dict]]:
     key, orgs = _console_orgs(sw.backup_dir, email, auto_login=not args.no_login,
                               chrome=getattr(args, "chrome", None))
@@ -966,40 +1120,50 @@ def _session_for(sw, email: str, args) -> tuple[str, list[dict]]:
 
 def _create_key(sw, args) -> None:
     num, email, org = sw.resolve_account(args.account)
-    out = Path(args.out)
-    if out.exists():
+    use_dpapi = bool(getattr(args, "dpapi", None))
+    out = Path(args.out) if not use_dpapi else None
+    if out is not None and out.exists():
         raise ConsoleError(f"{out} exists; give a new --out file (a key file is never overwritten)")
+    if use_dpapi:
+        dest = _DPAPI_DIR / f"{args.dpapi}.dpapi"
+        if dest.exists():
+            raise ConsoleError(f"{dest} exists; pick a different --dpapi name")
     key, orgs = _session_for(sw, email, args)
     credit = None
     if not args.org:
-        # Only to pick the default org: the credit-linked one. Without it, the
-        # only Console org (or --org) is used instead.
         cl_key = _claude_session(sw, email, org)
         if cl_key and org:
             with contextlib.suppress(bs.BillingSessionError, FileNotFoundError):
                 credit = fetch_credit_link(cl_key, org)
     target = _pick_org(orgs, args.org, credit)
     others = {o["uuid"] for o in api_orgs(orgs)} - {target["uuid"]}
-    fd = reserve_key_file(out)
+    fd = reserve_key_file(out) if out is not None else None
     try:
         made = create_key(sw.backup_dir, email, key, target["uuid"], args.name,
                           other_orgs=others, chrome=args.chrome)
     except BaseException:
-        os.close(fd)
-        out.unlink(missing_ok=True)
+        if fd is not None:
+            os.close(fd)
+            out.unlink(missing_ok=True)
         raise
     raw = made.pop("raw_key")
     try:
-        fill_key_file(fd, raw)
+        if use_dpapi:
+            saved = dpapi_encrypt_key(raw, args.dpapi)
+            storage_msg = f"dpapi {saved}"
+        else:
+            fill_key_file(fd, raw)
+            saved = out
+            storage_msg = str(out)
     except BaseException:
-        # The key exists in the Console but could not be saved: say which, so
-        # it can be deleted, and never show it.
-        error(f"Error: key {made.get('id')} was created but {out} could not be written; "
+        error(f"Error: key {made.get('id')} was created but could not be saved; "
               f"delete it: aswap console revoke-key {num} {made.get('id')} --yes")
         raise
     print(accent(f"  {num}: {email}  created key {args.name} in {target.get('name')} ({target['uuid'][:8]})"))
     expires = _utc(_str(made.get("expires_at"))) if made.get("expires_at") else "never"
-    print(f"     id {made.get('id')}  last4 {raw[-4:]}  sha8 {key_fingerprint(raw)}  expires {expires}  -> {out}")
+    print(f"     id {made.get('id')}  last4 {raw[-4:]}  sha8 {key_fingerprint(raw)}  expires {expires}  -> {storage_msg}")
+    if use_dpapi:
+        print(dimmed(f"     read it: powershell -NoProfile -File C:\\devino-creds\\secrets\\copy-secret.ps1 {args.dpapi}"))
     if made.get("wrongOrg"):
         error(f"Error: the Console put it in another org than {target['uuid']}: check it, or revoke it")
         sys.exit(1)
@@ -1084,6 +1248,126 @@ def _login(sw, args) -> None:
     print(accent(f"  Console session stored ({note})"))
 
 
+def _extract_keys(sw, args) -> None:
+    """Read every account's credit and keys, flag expiring credit, create
+    missing keys, and write them to ``--dir`` or DPAPI without printing."""
+    use_dpapi = getattr(args, "dpapi", False)
+    out_dir = Path(args.dir) if args.dir else None
+    if out_dir:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    can_create = out_dir is not None or use_dpapi
+    prefix = args.prefix
+    rows = []
+    named = bool(args.accounts)
+    walls: list[str] = []
+    no_login = args.no_login
+    created = 0
+    skipped = 0
+    for num, email, org in _accounts(sw, args.accounts):
+        has_console = session_store(sw.backup_dir).get(_identity(email)) is not None
+        acct = _read_account(sw, num, email, org, console=False, auto_login=False)
+        read_console = named or has_console or (acct.credit is not None and acct.credit.status == "linked")
+        if read_console:
+            acct = _read_account(sw, num, email, org, console=True,
+                                 auto_login=not no_login, chrome=args.chrome,
+                                 out=(lambda m: None) if args.json else print, walls=walls)
+            if not no_login and bs.WALL_STOPS_RUN.intersection(walls):
+                no_login = True
+                if not args.json:
+                    error("  Console sign-ins stopped for this run (a human check appeared)")
+        rows.append(acct)
+        if not args.json:
+            _print_account(acct)
+        if acct.console != "ok":
+            continue
+        for c_org in acct.orgs:
+            live_grants = [g for g in c_org.grants if g.remaining_usd > 0]
+            if not live_grants:
+                continue
+            active_keys = [k for k in c_org.keys if k.status == "active"]
+            if active_keys and not args.force:
+                if not args.json:
+                    for k in active_keys:
+                        print(dimmed(f"       -> already has key {k.name} …{k.last4 or '????'}"))
+                skipped += 1
+                continue
+            if not can_create:
+                if not args.json:
+                    print(accent(f"       -> needs a key (has ${c_org.balance_usd:.2f} credit); "
+                                 "pass --dir or --dpapi to create"))
+                continue
+            name = f"{prefix}{email.split('@')[0]}"
+            if use_dpapi:
+                dpapi_name = f"anthropic-credit-{email.split('@')[0]}"
+                dpapi_dest = _DPAPI_DIR / f"{dpapi_name}.dpapi"
+                if dpapi_dest.exists():
+                    if not args.json:
+                        print(dimmed(f"       -> {dpapi_dest} exists; skipping"))
+                    skipped += 1
+                    continue
+            else:
+                out_file = out_dir / f"{name}.key"
+                if out_file.exists():
+                    if not args.json:
+                        print(dimmed(f"       -> {out_file} exists; skipping"))
+                    skipped += 1
+                    continue
+            if not args.json:
+                print(accent(f"       -> creating key {name} in {c_org.name} ..."))
+            ckey, orgs = _session_for(sw, email, args)
+            others = {o["uuid"] for o in api_orgs(orgs)} - {c_org.uuid}
+            if use_dpapi:
+                made = create_key(sw.backup_dir, email, ckey, c_org.uuid, name,
+                                  other_orgs=others, chrome=args.chrome)
+                raw = made.pop("raw_key")
+                try:
+                    saved = dpapi_encrypt_key(raw, dpapi_name)
+                except BaseException:
+                    error(f"Error: key {made.get('id')} was created but DPAPI encrypt failed; "
+                          f"delete it: aswap console revoke-key {num} {made.get('id')} --yes")
+                    raise
+                sha = key_fingerprint(raw)
+                if not args.json:
+                    print(accent(f"       -> key …{raw[-4:]}  sha8 {sha}  -> dpapi {saved}"))
+            else:
+                fd = reserve_key_file(out_file)
+                try:
+                    made = create_key(sw.backup_dir, email, ckey, c_org.uuid, name,
+                                      other_orgs=others, chrome=args.chrome)
+                except BaseException:
+                    os.close(fd)
+                    out_file.unlink(missing_ok=True)
+                    raise
+                raw = made.pop("raw_key")
+                try:
+                    fill_key_file(fd, raw)
+                except BaseException:
+                    error(f"Error: key {made.get('id')} was created but {out_file} could not be written; "
+                          f"delete it: aswap console revoke-key {num} {made.get('id')} --yes")
+                    raise
+                sha = key_fingerprint(raw)
+                if not args.json:
+                    print(accent(f"       -> key …{raw[-4:]}  sha8 {sha}  -> {out_file}"))
+            created += 1
+    if args.json:
+        print(json.dumps({"accounts": [r.to_dict() for r in rows]}, indent=2))
+    else:
+        print()
+        # Summary: expiring credit
+        expiring = []
+        for a in rows:
+            for c_org in a.orgs:
+                for g in c_org.grants:
+                    w = expiry_warning(g)
+                    if w:
+                        expiring.append((a.number, a.email, c_org.name, g.remaining_usd, w))
+        if expiring:
+            error("Credit expiry alerts:")
+            for num, email, org_name, usd, w in expiring:
+                error(f"  {num} {email}  {org_name}: ${usd:.2f}  {w}")
+        print(f"Keys created: {created}, skipped (key exists): {skipped}")
+
+
 def console_command(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="aswap console",
@@ -1102,10 +1386,18 @@ def console_command(argv: list[str]) -> None:
     p.add_argument("--auto", action="store_true")
     p.add_argument("--chrome", metavar="PATH")
     p.add_argument("--timeout", type=float, default=LOGIN_TIMEOUT_S)
-    p = sub.add_parser("create-key", help="create an API key; it goes only to --out")
+    p = sub.add_parser("credit", help="focused credit dashboard: balance, expiry warnings, keys")
+    p.add_argument("accounts", nargs="*", metavar="NUM|EMAIL", help="default: every account")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-login", action="store_true")
+    p.add_argument("--chrome", metavar="PATH")
+    p = sub.add_parser("create-key", help="create an API key; it goes to --out or --dpapi")
     p.add_argument("account", metavar="NUM|EMAIL")
     p.add_argument("--name", required=True)
-    p.add_argument("--out", required=True, metavar="FILE", help="new file for the key (user-only access)")
+    grp = p.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--out", metavar="FILE", help="new file for the key (user-only access)")
+    grp.add_argument("--dpapi", metavar="NAME",
+                     help="encrypt with DPAPI to C:\\devino-creds\\secrets\\NAME.dpapi")
     p.add_argument("--org", metavar="UUID", help="Console org (default: the credit-linked or only one)")
     p.add_argument("--no-login", action="store_true")
     p.add_argument("--chrome", metavar="PATH")
@@ -1120,16 +1412,32 @@ def console_command(argv: list[str]) -> None:
     p.add_argument("account", metavar="NUM|EMAIL")
     p.add_argument("--org", required=True, metavar="CONSOLE_ORG_ID")
     p.add_argument("--yes", action="store_true", help="send it (without: show the request only)")
+    p = sub.add_parser("extract-keys",
+                        help="show credit and keys for every account; create missing keys into --dir or --dpapi")
+    p.add_argument("accounts", nargs="*", metavar="NUM|EMAIL", help="default: every account")
+    ekgrp = p.add_mutually_exclusive_group()
+    ekgrp.add_argument("--dir", metavar="DIR",
+                       help="directory for new key files (one per account, user-only access)")
+    ekgrp.add_argument("--dpapi", action="store_true",
+                       help="encrypt keys with DPAPI to C:\\devino-creds\\secrets\\<prefix><user>.dpapi")
+    p.add_argument("--prefix", default="orf-", metavar="STR",
+                   help="key name prefix (default: orf-)")
+    p.add_argument("--force", action="store_true",
+                   help="create a key even when the org already has active keys")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-login", action="store_true")
+    p.add_argument("--chrome", metavar="PATH")
     args = parser.parse_args(argv)
     if args.action is None:
-        parser.error("a subcommand is required: status, create-key, revoke-key, link-credit")
+        parser.error("a subcommand is required: credit, status, create-key, revoke-key, link-credit, extract-keys")
     if args.action == "login":
         error("Error: `aswap console login` is removed. Use: aswap login <NUM> -c")
         sys.exit(1)
     try:
         sw = _switcher(args.debug)
-        {"status": _status, "create-key": _create_key,
-         "revoke-key": _revoke_key, "link-credit": _link_credit}[args.action](sw, args)
+        {"status": _status, "credit": _credit_dashboard, "create-key": _create_key,
+         "revoke-key": _revoke_key, "link-credit": _link_credit,
+         "extract-keys": _extract_keys}[args.action](sw, args)
     except bs.LoginWall as e:
         error(f"Error: Console sign-in stopped ({e.kind}): {e}")
         sys.exit(1)

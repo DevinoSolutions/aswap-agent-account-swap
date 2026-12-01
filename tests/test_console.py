@@ -466,3 +466,290 @@ class TestReviewFixes:
         with pytest.raises(SystemExit):
             cs.console_command(["status"])
         assert "not found" in capsys.readouterr().err
+
+
+class TestExpiryWarning:
+    def _grant(self, iso: str | None, remaining: float = 199.0) -> cs.CreditGrant:
+        return cs.CreditGrant(
+            name="API credit (Ultra)", remaining_usd=remaining, granted_usd=200.0,
+            expires_at=iso, granted_at="2026-11-01T00:00:00Z", kind="promo",
+        )
+
+    def test_no_warning_when_distant(self):
+        assert cs.expiry_warning(self._grant("2099-12-31T23:59:59Z")) is None
+
+    def test_warning_within_24h(self, monkeypatch):
+        from datetime import datetime, timedelta, timezone
+
+        future = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()
+        w = cs.expiry_warning(self._grant(future))
+        assert w is not None and w.startswith("WARNING:")
+
+    def test_critical_within_8h(self, monkeypatch):
+        from datetime import datetime, timedelta, timezone
+
+        future = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat()
+        w = cs.expiry_warning(self._grant(future))
+        assert w is not None and w.startswith("CRITICAL:")
+
+    def test_expired_is_flagged(self):
+        assert cs.expiry_warning(self._grant("2020-01-01T00:00:00Z")) == "EXPIRED"
+
+    def test_none_expiry_is_no_warning(self):
+        assert cs.expiry_warning(self._grant(None)) is None
+
+    def test_expiry_hours_returns_negative_for_past(self):
+        h = cs.expiry_hours("2020-01-01T00:00:00Z")
+        assert h is not None and h < 0
+
+    def test_expiry_hours_none_on_bad_input(self):
+        assert cs.expiry_hours(None) is None
+        assert cs.expiry_hours("") is None
+
+
+class TestExtractKeys:
+    def _args(self, tmp_path, **kw):
+        base = dict(accounts=[], dir=None, prefix="orf-", force=False,
+                    json=False, no_login=True, chrome=None)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def _make_org(self, with_key=True, balance=199.0):
+        keys = (cs.ApiKey(id="k1", name="orf-test", last4="wxyz",
+                          created_at="2026-11-30T00:00:00Z", status="active",
+                          workspace_id="default"),) if with_key else ()
+        grants = (cs.CreditGrant(
+            name="API credit (Ultra)", remaining_usd=balance, granted_usd=200.0,
+            expires_at="2099-12-31T00:00:00Z", granted_at="2026-11-01T00:00:00Z",
+            kind="promo"),) if balance > 0 else ()
+        return cs.ConsoleOrg(
+            uuid=API_ORG, name="Org", balance_usd=balance,
+            grants=grants, offers=(), payment_methods=0, auto_reload="disabled",
+            keys=keys)
+
+    def test_shows_existing_keys_without_creating(self, tmp_path, monkeypatch, capsys):
+        org = self._make_org(with_key=True)
+        acct = cs.AccountConsole(number="7", email="a@x.com", plan="Ultra",
+                                 console="ok", orgs=[org])
+        monkeypatch.setattr(cs, "_accounts", lambda sw, wanted: [("7", "a@x.com", CHAT_ORG)])
+        monkeypatch.setattr(cs, "_read_account", lambda *a, **k: acct)
+        created = []
+        monkeypatch.setattr(cs, "create_key", lambda *a, **k: created.append(1))
+        cs._extract_keys(_sw(tmp_path), self._args(tmp_path))
+        assert created == []
+        assert "already has key" in capsys.readouterr().out
+
+    def test_says_needs_key_without_dir(self, tmp_path, monkeypatch, capsys):
+        org = self._make_org(with_key=False)
+        acct = cs.AccountConsole(number="7", email="a@x.com", plan="Ultra",
+                                 console="ok", orgs=[org])
+        monkeypatch.setattr(cs, "_accounts", lambda sw, wanted: [("7", "a@x.com", CHAT_ORG)])
+        monkeypatch.setattr(cs, "_read_account", lambda *a, **k: acct)
+        cs._extract_keys(_sw(tmp_path), self._args(tmp_path))
+        out = capsys.readouterr().out
+        assert "needs a key" in out and "--dir" in out
+
+    def test_creates_key_with_dir(self, tmp_path, monkeypatch, capsys):
+        org = self._make_org(with_key=False)
+        acct = cs.AccountConsole(number="7", email="a@x.com", plan="Ultra",
+                                 console="ok", orgs=[org])
+        monkeypatch.setattr(cs, "_accounts", lambda sw, wanted: [("7", "a@x.com", CHAT_ORG)])
+        monkeypatch.setattr(cs, "_read_account", lambda *a, **k: acct)
+        monkeypatch.setattr(cs, "_session_for", lambda sw, email, args: ("console-sk", API_ORGS))
+        monkeypatch.setattr(cs, "_restrict_to_user", lambda path: None)
+        monkeypatch.setattr(cs, "create_key", lambda *a, **k: {
+            "id": "k_new", "raw_key": "sk-ant-api03-TEST-abcd"})
+        key_dir = tmp_path / "keys"
+        cs._extract_keys(_sw(tmp_path), self._args(tmp_path, dir=str(key_dir)))
+        out = capsys.readouterr().out
+        assert "creating key" in out
+        key_file = key_dir / "orf-a.key"
+        assert key_file.exists()
+        assert key_file.read_text() == "sk-ant-api03-TEST-abcd"
+        assert "TEST" not in out and "abcd" in out
+
+    def test_skips_zero_balance_orgs(self, tmp_path, monkeypatch, capsys):
+        org = self._make_org(with_key=False, balance=0)
+        acct = cs.AccountConsole(number="7", email="a@x.com", plan="Ultra",
+                                 console="ok", orgs=[org])
+        monkeypatch.setattr(cs, "_accounts", lambda sw, wanted: [("7", "a@x.com", CHAT_ORG)])
+        monkeypatch.setattr(cs, "_read_account", lambda *a, **k: acct)
+        created = []
+        monkeypatch.setattr(cs, "create_key", lambda *a, **k: created.append(1))
+        cs._extract_keys(_sw(tmp_path), self._args(tmp_path, dir=str(tmp_path / "keys")))
+        assert created == []
+
+    def test_expiry_alert_summary(self, tmp_path, monkeypatch, capsys):
+        grant = cs.CreditGrant(
+            name="Ultra", remaining_usd=50.0, granted_usd=200.0,
+            expires_at="2020-01-01T00:00:00Z", granted_at="2026-11-01T00:00:00Z",
+            kind="promo")
+        org = cs.ConsoleOrg(
+            uuid=API_ORG, name="Org", balance_usd=50.0,
+            grants=(grant,), offers=(), payment_methods=0, auto_reload="disabled",
+            keys=(cs.ApiKey(id="k1", name="k", last4="xxxx",
+                            created_at="2026-01-01T00:00:00Z", status="active",
+                            workspace_id="default"),))
+        acct = cs.AccountConsole(number="7", email="a@x.com", plan="Ultra",
+                                 console="ok", orgs=[org])
+        monkeypatch.setattr(cs, "_accounts", lambda sw, wanted: [("7", "a@x.com", CHAT_ORG)])
+        monkeypatch.setattr(cs, "_read_account", lambda *a, **k: acct)
+        cs._extract_keys(_sw(tmp_path), self._args(tmp_path))
+        out = capsys.readouterr()
+        assert "EXPIRED" in out.err
+        assert "$50.00" in out.err
+
+    def test_json_mode_outputs_structured(self, tmp_path, monkeypatch, capsys):
+        acct = cs.AccountConsole(number="7", email="a@x.com", console="not read")
+        monkeypatch.setattr(cs, "_accounts", lambda sw, wanted: [("7", "a@x.com", CHAT_ORG)])
+        monkeypatch.setattr(cs, "_read_account", lambda *a, **k: acct)
+        cs._extract_keys(_sw(tmp_path), self._args(tmp_path, json=True))
+        data = json.loads(capsys.readouterr().out)
+        assert data["accounts"][0]["email"] == "a@x.com"
+
+
+class TestExpiryWarnings:
+    def test_expiry_hours_future(self):
+        from datetime import datetime, timezone, timedelta
+
+        future = (datetime.now(timezone.utc) + timedelta(hours=5)).isoformat()
+        h = cs.expiry_hours(future)
+        assert h is not None
+        assert 4.9 < h < 5.1
+
+    def test_expiry_hours_past(self):
+        from datetime import datetime, timezone, timedelta
+
+        past = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        h = cs.expiry_hours(past)
+        assert h is not None
+        assert h < 0
+
+    def test_expiry_hours_none_on_bad_input(self):
+        assert cs.expiry_hours(None) is None
+        assert cs.expiry_hours("not-a-date") is None
+        assert cs.expiry_hours("") is None
+
+    def test_expiry_warning_expired(self):
+        g = cs.CreditGrant(name="x", remaining_usd=50, granted_usd=200,
+                           expires_at="2020-01-01T00:00:00Z", granted_at=None, kind="promo")
+        assert cs.expiry_warning(g) == "EXPIRED"
+
+    def test_expiry_warning_critical(self):
+        from datetime import datetime, timezone, timedelta
+
+        soon = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat()
+        g = cs.CreditGrant(name="x", remaining_usd=50, granted_usd=200,
+                           expires_at=soon, granted_at=None, kind="promo")
+        w = cs.expiry_warning(g)
+        assert w is not None and w.startswith("CRITICAL")
+
+    def test_expiry_warning_warn_24h(self):
+        from datetime import datetime, timezone, timedelta
+
+        later = (datetime.now(timezone.utc) + timedelta(hours=16)).isoformat()
+        g = cs.CreditGrant(name="x", remaining_usd=50, granted_usd=200,
+                           expires_at=later, granted_at=None, kind="promo")
+        w = cs.expiry_warning(g)
+        assert w is not None and w.startswith("WARNING")
+
+    def test_expiry_warning_none_when_far(self):
+        from datetime import datetime, timezone, timedelta
+
+        far = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+        g = cs.CreditGrant(name="x", remaining_usd=50, granted_usd=200,
+                           expires_at=far, granted_at=None, kind="promo")
+        assert cs.expiry_warning(g) is None
+
+
+class TestTimeLeft:
+    def test_expired(self):
+        assert cs._time_left(-1) == "expired"
+
+    def test_minutes(self):
+        assert cs._time_left(0.5) == "30m"
+
+    def test_hours(self):
+        assert cs._time_left(12) == "12h"
+
+    def test_days(self):
+        assert cs._time_left(72) == "3d"
+
+    def test_none(self):
+        assert cs._time_left(None) == "?"
+
+
+class TestCreditDashboard:
+    def test_shows_only_accounts_with_credit(self, tmp_path, monkeypatch, capsys):
+        grant = cs.CreditGrant(
+            name="Ultra", remaining_usd=199.0, granted_usd=200.0,
+            expires_at="2027-01-01T00:00:00Z", granted_at="2026-12-01T00:00:00Z",
+            kind="promo")
+        org_with = cs.ConsoleOrg(
+            uuid=API_ORG, name="Org", balance_usd=199.0,
+            grants=(grant,), offers=(), payment_methods=0, auto_reload="disabled",
+            keys=(cs.ApiKey(id="k1", name="orf-a", last4="abcd",
+                            created_at="2026-01-01T00:00:00Z", status="active",
+                            workspace_id="default"),))
+        acct_with = cs.AccountConsole(number="3", email="a@x.com", plan="Ultra",
+                                       console="ok", orgs=[org_with])
+        acct_without = cs.AccountConsole(number="5", email="b@x.com", plan=None,
+                                          console="ok", orgs=[])
+        accounts = [("3", "a@x.com", CHAT_ORG), ("5", "b@x.com", "org2")]
+        monkeypatch.setattr(cs, "_accounts", lambda sw, wanted: accounts)
+        call_count = [0]
+        def mock_read(sw, num, email, org, **kwargs):
+            call_count[0] += 1
+            return acct_with if email == "a@x.com" else acct_without
+        monkeypatch.setattr(cs, "_read_account", mock_read)
+        monkeypatch.setattr(cs, "session_store", lambda root: SimpleNamespace(get=lambda k: None))
+
+        args = SimpleNamespace(accounts=[], json=False, no_login=True, chrome=None)
+        cs._credit_dashboard(_sw(tmp_path), args)
+        out = capsys.readouterr().out
+        assert "a@x.com" in out
+        assert "$199.00" in out
+        assert "b@x.com" not in out
+
+    def test_json_mode(self, tmp_path, monkeypatch, capsys):
+        acct = cs.AccountConsole(number="3", email="a@x.com", console="not read")
+        monkeypatch.setattr(cs, "_accounts", lambda sw, wanted: [("3", "a@x.com", CHAT_ORG)])
+        monkeypatch.setattr(cs, "_read_account", lambda *a, **k: acct)
+        monkeypatch.setattr(cs, "session_store", lambda root: SimpleNamespace(get=lambda k: None))
+
+        args = SimpleNamespace(accounts=["3"], json=True, no_login=True, chrome=None)
+        cs._credit_dashboard(_sw(tmp_path), args)
+        data = json.loads(capsys.readouterr().out)
+        assert "accounts" in data
+
+
+class TestConsoleCommandCredit:
+    def test_console_login_stub_still_exits_1(self):
+        with pytest.raises(SystemExit) as exc:
+            cs.console_command(["login", "1"])
+        assert exc.value.code == 1
+
+    def test_credit_subcommand_registered(self):
+        with pytest.raises(SystemExit):
+            cs.console_command(["credit", "--help"])
+
+
+class TestDpapiEncrypt:
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_dpapi_roundtrip(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        dest = cs.dpapi_encrypt_key("sk-ant-api03-TEST", "test-key")
+        assert dest.exists()
+        assert dest.suffix == ".dpapi"
+        assert dest.read_bytes() != b"sk-ant-api03-TEST"
+
+    def test_refuses_overwrite(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        (tmp_path / "existing.dpapi").write_text("x")
+        with pytest.raises(cs.ConsoleError, match="exists"):
+            cs.dpapi_encrypt_key("key", "existing")
+
+    @pytest.mark.skipif(os.name == "nt", reason="non-Windows only")
+    def test_refuses_on_non_windows(self):
+        with pytest.raises(cs.ConsoleError, match="Windows"):
+            cs.dpapi_encrypt_key("key", "test")
