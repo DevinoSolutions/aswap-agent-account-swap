@@ -2139,9 +2139,49 @@ def main() -> None:
     if argv and argv[0] == "login":
         # `aswap login` is the friendly spelling of `aswap billing login`:
         # capture a claude.ai session and mint a CC OAuth token in one step.
-        from claude_swap.billing_cli import billing_command
+        # -c/--console: also do the Console login afterwards.
+        # --console-only: refresh only the Console session (no claude.ai login).
+        console_flag = any(a in ("-c", "--console") for a in argv[1:])
+        console_only = "--console-only" in argv[1:]
+        login_argv = [a for a in argv[1:] if a not in ("-c", "--console", "--console-only")]
 
-        billing_command(["login", *argv[1:]])
+        # Parse the account: argparse-aware extraction (skip option values).
+        import argparse as _ap
+        _p = _ap.ArgumentParser(add_help=False)
+        _p.add_argument("account", nargs="?")
+        _p.add_argument("--chrome", default=None)
+        _p.add_argument("--timeout", type=float, default=None)
+        _p.add_argument("--auto", action="store_true")
+        _p.add_argument("--no-token", action="store_true")
+        _p.add_argument("--push-to", default=None)
+        _p.add_argument("--no-push", action="store_true")
+        _known, _ = _p.parse_known_args(login_argv)
+
+        if not console_only:
+            from claude_swap.billing_cli import billing_command
+            billing_command(["login", *login_argv])
+
+        if console_flag or console_only:
+            if not _known.account:
+                print("Error: -c/--console needs an account: aswap login <NUM> -c", file=sys.stderr)
+                sys.exit(1)
+            try:
+                from claude_swap.console import _login as console_login, _switcher as console_switcher, LOGIN_TIMEOUT_S
+                _cargs = _ap.Namespace(
+                    account=_known.account, auto=True,
+                    chrome=_known.chrome,
+                    timeout=_known.timeout or LOGIN_TIMEOUT_S,
+                    debug=False,
+                )
+                console_login(console_switcher(False), _cargs)
+            except Exception as e:  # noqa: BLE001
+                print(f"Error (Console login): {e}", file=sys.stderr)
+                sys.exit(1)
+        return
+    if argv and argv[0] == "open":
+        from claude_swap.open_browser import open_command
+
+        open_command(argv[1:])
         return
     if argv and argv[0] == "token":
         from claude_swap.token_push import token_command

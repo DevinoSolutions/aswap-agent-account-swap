@@ -252,7 +252,7 @@ class TestSessions:
     def test_an_expired_session_is_marked_and_reported_without_login(self, tmp_path, monkeypatch):
         cs.session_store(tmp_path).put(("a@x.com", ""), "dead")
         monkeypatch.setattr(cs, "fetch_console_orgs", lambda k: (_ for _ in ()).throw(bs.SessionExpired("x")))
-        assert cs._console_orgs(tmp_path, "a@x.com", auto_login=False) == (None, "session expired (aswap console login a@x.com --auto)")
+        assert cs._console_orgs(tmp_path, "a@x.com", auto_login=False) == (None, "session expired (aswap login a@x.com -c)")
         assert cs.session_store(tmp_path).get(("a@x.com", ""))["status"] == "expired"
 
     def test_a_missing_session_signs_in_when_allowed(self, tmp_path, monkeypatch):
@@ -265,7 +265,7 @@ class TestSessions:
 
         monkeypatch.setattr(cs, "login", fake_login)
         monkeypatch.setattr(cs, "fetch_console_orgs", lambda k: [{"uuid": API_ORG, "capabilities": ["api"]}])
-        assert cs._console_orgs(tmp_path, "a@x.com", auto_login=False) == (None, "no session (aswap console login a@x.com --auto)")
+        assert cs._console_orgs(tmp_path, "a@x.com", auto_login=False) == (None, "no session (aswap login a@x.com -c)")
         key, orgs = cs._console_orgs(tmp_path, "a@x.com", auto_login=True)
         assert (key, calls) == ("fresh", ["a@x.com"])
 

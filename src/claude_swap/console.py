@@ -11,8 +11,8 @@ Two sides, each read with the session aswap keeps for it:
 - **the Claude Console** (``platform.claude.com``, a Console session of its
   own, ``console_sessions.json``): what the org actually holds. A claude.ai
   session is refused on every Console org (403 ``permission_error``,
-  measured 2026-11-30), so ``aswap console login N --auto`` signs in to the
-  Console the way ``aswap login N --auto`` signs in to claude.ai: the email
+  measured 2026-11-30), so ``aswap login N -c`` (or ``--console-only``) signs
+  in to the Console the way ``aswap login N --auto`` signs in to claude.ai: the email
   is entered, the magic link is read from the login mailboxes and opened in
   aswap's own browser, and the session is stored. Credit grants (name,
   remaining, granted, expiry), claimable offers, payment methods, auto-reload
@@ -697,7 +697,7 @@ def _console_orgs(root: Path, email: str, *, auto_login: bool, chrome=None, out=
             key = None
     if not auto_login:
         why = "no session" if row is None else "session expired"
-        return None, f"{why} (aswap console login {email} --auto)"
+        return None, f"{why} (aswap login {email} -c)"
     key = login(root, email, chrome=chrome, out=out)
     return key, fetch_console_orgs(key)
 
@@ -746,7 +746,7 @@ def _read_account(sw, num: str, email: str, org: str, *, console: bool, auto_log
         acct.console = f"sign-in stopped: {e.kind}: {e}"
         return acct
     except bs.SessionExpired:
-        acct.console = f"Console session expired (aswap console login {num} --auto)"
+        acct.console = f"Console session expired (aswap login {num} -c)"
         return acct
     except (bs.BillingSessionError, FileNotFoundError) as e:
         acct.console = str(e) if not isinstance(e, FileNotFoundError) else "not found"
@@ -762,7 +762,7 @@ def _read_account(sw, num: str, email: str, org: str, *, console: bool, auto_log
         acct.orgs = [read_org(ckey, o) for o in found]
     except bs.SessionExpired:
         session_store(sw.backup_dir).mark(_identity(email), "expired")
-        acct.console = f"Console session expired (aswap console login {num} --auto)"
+        acct.console = f"Console session expired (aswap login {num} -c)"
         return acct
     except (bs.BillingSessionError, FileNotFoundError) as e:
         acct.console = str(e) if not isinstance(e, FileNotFoundError) else "not found"
@@ -1074,7 +1074,7 @@ def _link_credit(sw, args) -> None:
 def _login(sw, args) -> None:
     num, email, _org = sw.resolve_account(args.account)
     if not args.auto:
-        raise ConsoleError("the Console sign-in is hands-free only: aswap console login N --auto")
+        raise ConsoleError("the Console sign-in is hands-free only: aswap login N -c")
     if not inbox.load_sources(sw.backup_dir):
         raise ConsoleError("no login mailbox is connected (aswap inbox add ...)")
     print(f"Account-{num}: {accent(email)}")
@@ -1097,9 +1097,9 @@ def console_command(argv: list[str]) -> None:
     p.add_argument("--no-login", action="store_true",
                    help="never sign in to the Console; accounts without a session say so")
     p.add_argument("--chrome", metavar="PATH")
-    p = sub.add_parser("login", help="sign in to the Console hands-free and store the session")
-    p.add_argument("account", metavar="NUM|EMAIL")
-    p.add_argument("--auto", action="store_true", help="read the sign-in link from the login mailboxes")
+    p = sub.add_parser("login", help="(removed) use: aswap login <NUM> -c")
+    p.add_argument("account", nargs="?", metavar="NUM|EMAIL")
+    p.add_argument("--auto", action="store_true")
     p.add_argument("--chrome", metavar="PATH")
     p.add_argument("--timeout", type=float, default=LOGIN_TIMEOUT_S)
     p = sub.add_parser("create-key", help="create an API key; it goes only to --out")
@@ -1122,16 +1122,19 @@ def console_command(argv: list[str]) -> None:
     p.add_argument("--yes", action="store_true", help="send it (without: show the request only)")
     args = parser.parse_args(argv)
     if args.action is None:
-        parser.error("a subcommand is required: status, login, create-key, revoke-key, link-credit")
+        parser.error("a subcommand is required: status, create-key, revoke-key, link-credit")
+    if args.action == "login":
+        error("Error: `aswap console login` is removed. Use: aswap login <NUM> -c")
+        sys.exit(1)
     try:
         sw = _switcher(args.debug)
-        {"status": _status, "login": _login, "create-key": _create_key,
+        {"status": _status, "create-key": _create_key,
          "revoke-key": _revoke_key, "link-credit": _link_credit}[args.action](sw, args)
     except bs.LoginWall as e:
         error(f"Error: Console sign-in stopped ({e.kind}): {e}")
         sys.exit(1)
     except bs.SessionExpired as e:
-        error(f"Error: {e}: aswap console login N --auto (Console) or aswap login N --auto (claude.ai)")
+        error(f"Error: {e}: aswap login N --auto -c (claude.ai + Console) or aswap login N --auto (claude.ai only)")
         sys.exit(1)
     except bs.BillingSessionError as e:
         error(f"Error: {e}")
