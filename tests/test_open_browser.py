@@ -80,28 +80,24 @@ def test_refuses_disabled_account():
         assert caught["code"] == 1
 
 
-def test_weekly_pct_reads_seven_day(tmp_path):
+def test_weekly_pct_reads_seven_day():
     from claude_swap.open_browser import _weekly_pct
+    from claude_swap.usage_store import UsageEntry
     from unittest.mock import MagicMock
     sw = MagicMock()
-    sw._usage_store._read_rows.return_value = {
-        "8": {
-            "identity": ["test@test.com", "org1"],
-            "lastGood": {"seven_day": {"pct": 95.5, "resets_at": "2026-12-07T00:00:00Z"}},
-        }
+    sw._usage_store.entries.return_value = {
+        "8": UsageEntry(last_good={"seven_day": {"pct": 95.5, "resets_at": "2026-12-07T00:00:00Z"}}),
     }
     assert _weekly_pct(sw, "8", "test@test.com", "org1") == 95.5
 
 
 def test_weekly_pct_100_warning():
     from claude_swap.open_browser import _weekly_pct
+    from claude_swap.usage_store import UsageEntry
     from unittest.mock import MagicMock
     sw = MagicMock()
-    sw._usage_store._read_rows.return_value = {
-        "8": {
-            "identity": ["test@test.com", "org1"],
-            "lastGood": {"seven_day": {"pct": 100.0, "resets_at": "2026-12-07T00:00:00Z"}},
-        }
+    sw._usage_store.entries.return_value = {
+        "8": UsageEntry(last_good={"seven_day": {"pct": 100.0, "resets_at": "2026-12-07T00:00:00Z"}}),
     }
     pct = _weekly_pct(sw, "8", "test@test.com", "org1")
     assert pct is not None and pct >= 100
@@ -111,20 +107,16 @@ def test_weekly_pct_missing_data():
     from claude_swap.open_browser import _weekly_pct
     from unittest.mock import MagicMock
     sw = MagicMock()
-    sw._usage_store._read_rows.return_value = {}
+    sw._usage_store.entries.return_value = {}
     assert _weekly_pct(sw, "8", "test@test.com", "org1") is None
 
 
-def test_weekly_pct_wrong_identity():
+def test_weekly_pct_no_last_good():
     from claude_swap.open_browser import _weekly_pct
+    from claude_swap.usage_store import UsageEntry
     from unittest.mock import MagicMock
     sw = MagicMock()
-    sw._usage_store._read_rows.return_value = {
-        "8": {
-            "identity": ["other@test.com", "org2"],
-            "lastGood": {"seven_day": {"pct": 50.0}},
-        }
-    }
+    sw._usage_store.entries.return_value = {"8": UsageEntry()}
     assert _weekly_pct(sw, "8", "test@test.com", "org1") is None
 
 
