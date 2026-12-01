@@ -610,7 +610,7 @@ class TestExtractKeys:
 
 class TestExpiryWarnings:
     def test_expiry_hours_future(self):
-        from datetime import datetime, timezone, timedelta
+        from datetime import datetime, timedelta, timezone
 
         future = (datetime.now(timezone.utc) + timedelta(hours=5)).isoformat()
         h = cs.expiry_hours(future)
@@ -618,7 +618,7 @@ class TestExpiryWarnings:
         assert 4.9 < h < 5.1
 
     def test_expiry_hours_past(self):
-        from datetime import datetime, timezone, timedelta
+        from datetime import datetime, timedelta, timezone
 
         past = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
         h = cs.expiry_hours(past)
@@ -636,7 +636,7 @@ class TestExpiryWarnings:
         assert cs.expiry_warning(g) == "EXPIRED"
 
     def test_expiry_warning_critical(self):
-        from datetime import datetime, timezone, timedelta
+        from datetime import datetime, timedelta, timezone
 
         soon = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat()
         g = cs.CreditGrant(name="x", remaining_usd=50, granted_usd=200,
@@ -645,7 +645,7 @@ class TestExpiryWarnings:
         assert w is not None and w.startswith("CRITICAL")
 
     def test_expiry_warning_warn_24h(self):
-        from datetime import datetime, timezone, timedelta
+        from datetime import datetime, timedelta, timezone
 
         later = (datetime.now(timezone.utc) + timedelta(hours=16)).isoformat()
         g = cs.CreditGrant(name="x", remaining_usd=50, granted_usd=200,
@@ -654,7 +654,7 @@ class TestExpiryWarnings:
         assert w is not None and w.startswith("WARNING")
 
     def test_expiry_warning_none_when_far(self):
-        from datetime import datetime, timezone, timedelta
+        from datetime import datetime, timedelta, timezone
 
         far = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
         g = cs.CreditGrant(name="x", remaining_usd=50, granted_usd=200,
