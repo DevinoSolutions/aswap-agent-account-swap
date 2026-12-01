@@ -2712,6 +2712,7 @@ class ClaudeAccountSwitcher:
             resets_at,
             slot=int(num) if str(num).isdigit() else None,
             tier=tier,
+            pct=window.get("pct"),
         )
 
     def _on_resubscribed(self, num: str, email: str, org: str) -> None:
