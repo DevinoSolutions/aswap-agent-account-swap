@@ -7294,7 +7294,11 @@ class TestWarmReserve:
         from claude_swap import oauth
 
         active = {"seven_day": {"pct": 99, "resets_at": _R_SOON}, oauth.NO_FIVE_HOUR: True}
-        with patch("claude_swap.autoswitch.WarmupEngine", self._NoWarmer):
+        # Inside its drain window, so the 5-hour-accounts-first order
+        # (NO_5H_DRAIN_WINDOW_S) is not what keeps or moves it here.
+        with patch("claude_swap.autoswitch.WarmupEngine", self._NoWarmer), patch(
+            "claude_swap.autoswitch.NO_5H_DRAIN_WINDOW_S", float("inf")
+        ):
             h = self._harness(temp_home, warmup=True)
             assert self._tick(h, active) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
