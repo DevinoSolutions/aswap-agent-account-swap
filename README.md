@@ -611,6 +611,8 @@ pipx uninstall aswap
 
 Unit tests run with `uv run pytest`; the end-to-end tier, which drives the real `aswap` binary against a fake Claude server, runs with `uv run pytest -m e2e tests/e2e`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+**After any reinstall or update**, restart `aswap auto` or the pinned TUI app before you finish. A `uv tool install --force` kills the running process; leaving it dead means no auto-switching until someone notices.
+
 ## License
 
 GNU Affero General Public License v3.0 or later; see [LICENSE](LICENSE). If you run a modified aswap for other people, including as a network service, you must offer them its source under the same license.
