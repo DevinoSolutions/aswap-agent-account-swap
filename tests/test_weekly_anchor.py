@@ -519,3 +519,31 @@ class TestCarryover:
         assert wa.carryover(store.get(ID), _dt("2026-11-30T18:00:00")) is None  # still paid
         assert wa.carryover(None, _dt("2026-11-30T18:00:00")) is None
         assert wa.carryover(wa._new_row(ID), _dt("2026-11-30T18:00:00")) is None
+
+
+class TestTierUsage:
+    """Owner 2026-11-30: each plan tier keeps its own weekly count, and it
+    survives a lapse or a plan change until that tier's window ends."""
+
+    def test_each_tier_keeps_its_last_weekly_reading(self, tmp_path):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt("2026-11-26T04:00:00").timestamp()))
+        store.observe(ID, "2026-12-02T05:00:00+00:00", slot=2, tier=X20, pct=95.0)
+        store.clock.t = _dt("2026-11-30T22:00:00").timestamp()
+        store.observe(ID, "2026-12-02T05:00:00+00:00", slot=2, tier="default_claude_max_5x", pct=55.0)
+        view = wa.weekly_view(store.get(ID), _dt("2026-11-30T23:00:00"))
+        other = view["tiers"][wa.normalize_tier(X20)]["usage"]
+        assert other["pct"] == 95.0 and other["until"] == "2026-12-02T05:00:00+00:00"
+        assert "95% used until" in wa.weekly_text(view)
+
+    def test_a_tier_whose_window_ended_reads_as_fresh(self, tmp_path):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt("2026-11-26T04:00:00").timestamp()))
+        store.observe(ID, "2026-12-02T05:00:00+00:00", slot=2, tier=X20, pct=95.0)
+        block = store.get(ID)["tiers"][wa.normalize_tier(X20)]
+        assert wa.tier_usage(block, _dt("2026-12-02T04:59:00"))["pct"] == 95.0
+        assert wa.tier_usage(block, _dt("2026-12-02T05:00:00")) is None
+
+    def test_a_reading_without_a_percent_keeps_the_stored_one(self, tmp_path):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt("2026-11-26T04:00:00").timestamp()))
+        store.observe(ID, "2026-12-02T05:00:00+00:00", slot=2, tier=X20, pct=95.0)
+        store.observe(ID, "2026-12-02T05:00:00+00:00", slot=2, tier=X20)
+        assert store.get(ID)["tiers"][wa.normalize_tier(X20)]["usage"]["pct"] == 95.0

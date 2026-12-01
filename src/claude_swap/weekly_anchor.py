@@ -329,8 +329,14 @@ class WeeklyAnchorStore:
         resets_at: object,
         slot: int | None,
         tier: object = None,
+        pct: object = None,
     ) -> None:
-        """Record one ``seven_day.resets_at`` reading for the account's tier."""
+        """Record one ``seven_day.resets_at`` reading for the account's tier.
+
+        ``pct`` is that window's weekly % used. Owner 2026-11-30: claude.ai
+        keeps a separate weekly count per plan tier, and a tier's count
+        survives a lapse or a plan change until its own window ends, so the
+        last % read on each tier is kept beside that tier's schedule."""
         anchor = anchor_from_reset(resets_at)
         if anchor is None:
             return
@@ -368,6 +374,16 @@ class WeeklyAnchorStore:
                 obs.append({"resetsAt": reset_dt.isoformat(), "seenAt": now_iso})
                 del obs[:-HISTORY_CAP]
                 changed = True
+            if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+                was = block.get("usage") if isinstance(block.get("usage"), dict) else {}
+                was_end = _parse(was.get("resetsAt"))
+                if (
+                    was.get("pct") != float(pct)
+                    or was_end is None
+                    or abs((was_end - reset_dt).total_seconds()) > _SAME_WINDOW_S
+                ):
+                    block["usage"] = {"pct": float(pct), "resetsAt": reset_dt.isoformat(), "seenAt": now_iso}
+                    changed = True
             if not _valid_anchor(block.get("anchor")):
                 block["anchor"] = anchor
                 changed = True
@@ -647,6 +663,9 @@ def _merge_tier(mine: dict | None, theirs: dict) -> dict:
         bucket = (_parse(o["resetsAt"]) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H")
         by_window.setdefault(bucket, o)
     merged["observations"] = sorted(by_window.values(), key=lambda o: o["resetsAt"])[-HISTORY_CAP:]
+    usages = [b["usage"] for b in (mine, theirs) if isinstance(b.get("usage"), dict)]
+    if usages:
+        merged["usage"] = max(usages, key=lambda u: u.get("seenAt") or "")
     merged["moved"] = bool(
         mine.get("moved")
         or theirs.get("moved")
@@ -859,6 +878,7 @@ def weekly_view(row: dict | None, now: datetime | None = None) -> dict | None:
             "anchor": b["anchor"],
             "moved": bool(b.get("moved")),
             "observations": len(b.get("observations") or []),
+            **({"usage": used} if (used := tier_usage(b, now)) else {}),
         }
         for name, b in (row.get("tiers") or {}).items()
         if _valid_anchor(b.get("anchor"))
@@ -872,6 +892,21 @@ def weekly_view(row: dict | None, now: datetime | None = None) -> dict | None:
         "tiers": tiers,
         **({"fiveHour": five} if five else {}),
     }
+
+
+def tier_usage(block: dict | None, now: datetime) -> dict | None:
+    """``{"pct", "until", "seenAt"}``: the weekly % last read on one tier,
+    while that tier's window is still running. None once the window ended
+    (the tier's count is back to zero) or when no % was ever read on it.
+    Derived from the stored reading on every call, so it cannot go stale."""
+    usage = (block or {}).get("usage")
+    if not isinstance(usage, dict):
+        return None
+    until = _parse(usage.get("resetsAt"))
+    pct = usage.get("pct")
+    if until is None or not isinstance(pct, (int, float)) or until <= now.astimezone(timezone.utc):
+        return None
+    return {"pct": float(pct), "until": until.isoformat(), "seenAt": usage.get("seenAt")}
 
 
 def five_hour_view(row: dict | None) -> dict | None:
@@ -947,8 +982,16 @@ def weekly_text(view: dict | None) -> str | None:
     five = five_hour_text(view.get("fiveHour"))
     if five:
         text += f" · {five}"
+    def other(name: str, t: dict) -> str:
+        text = f"{tier_label(name)}: {anchor_label(t['anchor'])}"
+        used = t.get("usage")
+        until = _parse(used.get("until")) if isinstance(used, dict) else None
+        if until is not None:
+            text += f", {used['pct']:.0f}% used until {until.astimezone():%b %d %H:%M}"
+        return text
+
     others = [
-        f"{tier_label(name)}: {anchor_label(t['anchor'])}"
+        other(name, t)
         for name, t in (view.get("tiers") or {}).items()
         if name not in (tier, UNKNOWN_TIER)
     ]

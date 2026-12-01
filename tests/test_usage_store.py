@@ -1719,6 +1719,14 @@ class TestResetDrop:
         # the week end jitters by a second between reads
         assert reset_drop(self._u(99), self._u(9, week="2099-12-04T15:59:59.9+00:00")) == [("7d", 99.0, 9.0)]
 
+    def test_a_plan_change_is_not_a_reset(self):
+        # 20x (no 5-hour window) -> 5x: the fall is the other plan's own count.
+        from claude_swap.usage_store import reset_drop
+
+        old, new = dict(self._u(99, 48), no_five_hour=True), dict(self._u(3, 0), five_hour={"pct": 1.0})
+        assert reset_drop(old, new) == []
+        assert reset_drop(new, old) == []
+
     def test_rollover_growth_and_noise_are_not(self):
         from claude_swap.usage_store import reset_drop
 

@@ -99,10 +99,23 @@ def _window_points(usage: object) -> dict[str, tuple[float, float]]:
     return out
 
 
+def _has_five_hour(usage: object) -> bool | None:
+    if not isinstance(usage, dict):
+        return None
+    if usage.get("no_five_hour"):
+        return False
+    return True if isinstance(usage.get("five_hour"), dict) else None
+
+
 def reset_drop(old: object, new: object) -> list[tuple[str, float, float]]:
     """Windows whose % fell while their week end stayed put: only a claude.ai
     limit reset does that (the weekly rollover moves the week end on). Empty
     when nothing fell. ``resets_at`` jitters by a second, hence the slack."""
+    had, has = _has_five_hour(old), _has_five_hour(new)
+    if had is not None and has is not None and had != has:
+        # The plan changed (5x <-> 20x). Each plan keeps its own weekly
+        # count, so the drop is the other plan's count, not a reset.
+        return []
     before, after = _window_points(old), _window_points(new)
     out = []
     for name, (pct, ends) in after.items():

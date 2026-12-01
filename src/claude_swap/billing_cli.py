@@ -517,7 +517,8 @@ def _plan(sw, args) -> None:
                 how = "" if carry["basis"] == "seen" else ", estimated from its weekly reset"
                 lead = "if it lapses, its" if r["state"] == "ending" else "its"
                 print(accent(f"     wait: {lead} last paid week runs until {until:%a %b %d %H:%M} local{how};"
-                           " bought back before then it returns with that week's usage"))
+                           " bought back on the same plan before then it returns with that week's usage"
+                           " (another plan keeps its own weekly count)"))
             else:
                 print(f"     buy now -> {r['quotasIfNow']} weekly quotas (next reset in {r['nextResetInHours']}h)")
             print(f"     best: {when:%a %b %d %H:%M} local -> {r['quotas']} quotas (windows h: {r['windowsHours']})")
