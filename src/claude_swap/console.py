@@ -42,6 +42,8 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 from pathlib import Path
 
 from claude_swap import billing_session as bs
@@ -1767,8 +1769,10 @@ def _link_credit(sw, args) -> None:
 # What it did is kept in ``console_claims.json`` (ids, names, the key's last 4
 # and hash: no secret), so a run that stopped halfway (credit not granted
 # yet, proxy route not live) is finished by a later one and nothing is done
-# twice. Only links made here are continued: a credit linked by hand is left
-# alone.
+# twice. A credit linked before this command existed is followed from its
+# next monthly grant on; its present key is left alone. Every month's new
+# credit gets its own key the same way, and each event a person should know
+# of (claimable tomorrow, claimed, failed) is sent once as a notice.
 
 CLAIMS_FILE = "console_claims.json"
 PROXY_BASE_ENV = "ASWAP_PROXY_BASE_URL"
@@ -1793,7 +1797,55 @@ def _claims_load(root: Path) -> dict:
 
 
 _CLAIM_LOCK = "console_claims.lock"
-_CLAIM_LOCK_STALE_S = 2 * 3600.0
+# Under the hour between two scheduled runs: the task kills a run at 55 minutes without
+# letting it remove its lock, and the next run must not be refused for that.
+_CLAIM_LOCK_STALE_S = 57 * 60.0
+# A lock whose run is still alive is kept this long (a run by hand may outlast the hour);
+# past it the process id must be another program's, reusing the number.
+_CLAIM_LOCK_DEAD_S = 6 * 3600.0
+
+
+def _pid_alive(pid: int) -> bool:
+    """A process with this id is running. (Never ``os.kill(pid, 0)`` on Windows: it ends the process.)"""
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True  # it exists, and is not ours to signal
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # access denied: it exists
+    try:
+        code = wintypes.DWORD()
+        return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _lock_is_stale(path: Path) -> bool:
+    age = time.time() - path.stat().st_mtime
+    if age <= _CLAIM_LOCK_STALE_S:
+        return False
+    if age > _CLAIM_LOCK_DEAD_S:
+        return True
+    try:
+        pid = int(path.read_text(encoding="ascii").strip() or 0)
+    except (OSError, ValueError):
+        return True
+    return not _pid_alive(pid)
 
 
 @contextlib.contextmanager
@@ -1801,12 +1853,12 @@ def _claim_lock(root: Path):
     """One ``claim-due --yes`` at a time: two would each see "no key yet" and make one."""
     path = Path(root) / _CLAIM_LOCK
     with contextlib.suppress(OSError):
-        if time.time() - path.stat().st_mtime > _CLAIM_LOCK_STALE_S:
+        if _lock_is_stale(path):
             path.unlink()  # left by a run that was killed
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     except FileExistsError:
-        raise ConsoleError("another aswap console claim-due is running (or was killed under two hours "
+        raise ConsoleError("another aswap console claim-due is running (or was killed under an hour "
                            f"ago: {path})") from None
     try:
         os.write(fd, str(os.getpid()).encode())
@@ -1910,7 +1962,7 @@ def prod_state(org: ConsoleOrg, email: str, prod: list[dict] | None,
     hit = [r for r in prod if r.get("fp8") in mine]
     if not hit:
         names = {org.name, _credit_user(email)} | {k.name for k in org.keys if k.status == "active"}
-        hit = [r for r in prod if r.get("org") == org.name or r.get("label") in names]
+        hit = [r for r in prod if r.get("org") in (org.name, org.uuid) or r.get("label") in names]
     if not hit:
         return "not on prod"
     row = next((r for r in hit if r.get("usable") is True), hit[0])
@@ -1922,55 +1974,162 @@ def prod_state(org: ConsoleOrg, email: str, prod: list[dict] | None,
     return f"on prod: off ({re.sub(r'[^A-Za-z0-9 _.,:$%/-]', '', why)[:80] or 'not usable'})"
 
 
-def push_paid_key(raw_key: str, *, label: str, org: str | None, expires_at: str | None,
-                  grant_usd: float | None) -> tuple[str, str]:
-    """Hand a credit key to the AI proxy's admin route: ``("pushed" | "pending" | "failed", why)``.
+class PushResult(NamedTuple):
+    result: str  # "pushed" | "pending" | "failed" | "retry"
+    why: str
+    usable: bool | None = None  # what the proxy says of the key once stored
+    usable_why: str = ""
 
-    ``pending`` means nothing is wrong with the key: the route is not
-    deployed yet (404) or this run has no admin key, and a later run sends
-    it. The admin key is read from the environment and the answer is
-    reported by status and error code only, so neither key can reach a log.
+
+_KEY_LIKE = re.compile(r"sk-[A-Za-z0-9_-]{8,}", re.IGNORECASE)
+_PROXY_NAME = re.compile(r"[^A-Za-z0-9._@-]")
+
+
+def _safe_text(text: object, cap: int = 160) -> str:
+    """Words from another service, safe to print and mail: plain characters, no key, capped."""
+    if not isinstance(text, str):
+        return ""
+    # Odd characters go first: taken out after the key check, they could join a key back together.
+    text = re.sub(r"[^A-Za-z0-9 _.,:;()$%/@'+=#\[\]\\-]", "", text)
+    return _KEY_LIKE.sub("[key]", text)[:cap].strip()
+
+
+def proxy_name(value: str) -> str:
+    """``value`` as the proxy takes a label or an org: 1-40 of letters, digits, ``. _ @ -``."""
+    name = _PROXY_NAME.sub("-", value).lstrip("._@-")[:40]
+    return name or "unnamed"
+
+
+def push_paid_key(raw_key: str, *, label: str, org: str, expires_at: str | None,
+                  grant_usd: float | None, credit_usd: float | None = None) -> PushResult:
+    """Hand a credit key to the AI proxy's key store (``POST /api/admin/paid-keys``).
+
+    ``org`` is the Console org's id: the proxy counts one balance per org,
+    so every key of one org must name it the same way. ``credit_usd`` is
+    what the grant still holds (left out: the whole grant).
+
+    ``pushed`` only when the proxy answers with this key's own fp8.
+    ``pending``: nothing is wrong with the key, the route is not deployed
+    (404) or this run has no admin key. ``retry``: the proxy could not be
+    reached or could not tell (5xx). ``failed``: it refused (bad field, or
+    Anthropic refused the key). The admin key is read from the environment,
+    and what the proxy said is cleaned of anything key-shaped before it is
+    reported.
     """
     admin = _proxy_admin_key()
     if not admin:
-        return "pending", f"no admin key in {' or '.join(_ADMIN_KEY_ENVS)}"
+        return PushResult("pending", f"no admin key in {' or '.join(_ADMIN_KEY_ENVS)}")
     url = _proxy_base() + _PROXY_PAID_KEYS
-    body = json.dumps({"key": raw_key, "label": label, "org": org, "expires_at": expires_at,
-                       "grant_usd": grant_usd})
+    fields: dict = {"key": raw_key, "label": proxy_name(label), "org": proxy_name(org),
+                    "expires_at": expires_at, "grant_usd": grant_usd, "by": "aswap claim-due"}
+    if credit_usd is not None and grant_usd is not None:
+        fields["credit_usd"] = max(0.0, min(float(credit_usd), float(grant_usd)))
     headers = {"Authorization": f"Bearer {admin}", "Content-Type": "application/json",
                "Accept": "application/json", "User-Agent": "aswap-claim-due"}
     try:
-        status, text = bs._http_get(url, headers, 40.0, body)
+        status, text = bs._http_get(url, headers, 60.0, json.dumps(fields))
     except bs.BillingSessionError:
-        return "failed", "the proxy could not be reached"
+        return PushResult("retry", "the proxy could not be reached")
+    try:
+        answer = json.loads(text)
+    except ValueError:
+        answer = None
+    answer = answer if isinstance(answer, dict) else {}
     if status == 404:
-        return "pending", "the proxy has no paid-keys route yet (404)"
+        return PushResult("pending", "the proxy has no paid-keys route yet (404)")
+    said = _safe_text(answer.get("error")) or _safe_text(answer.get("note"))
     if 200 <= status < 300:
-        return "pushed", f"HTTP {status}"
+        if answer.get("fp8") != key_fingerprint(raw_key):
+            return PushResult("retry", f"proxy HTTP {status} did not confirm this key")
+        usable = answer.get("usable") if isinstance(answer.get("usable"), bool) else None
+        return PushResult("pushed", f"HTTP {status}" + (f", {said}" if said else ""), usable,
+                          _safe_text(answer.get("why")))
     if status == 409:
         # "Already there" counts only when the proxy lists this very key.
         rows = fetch_prod_paid_keys()
-        if rows is not None and any(r.get("fp8") == key_fingerprint(raw_key) for r in rows):
-            return "pushed", "already on the proxy (409)"
-        return "failed", "proxy HTTP 409 and it does not list this key"
-    code = bs.error_code(text)
-    return "failed", f"proxy HTTP {status}" + (f" ({code})" if code else "")
+        row = next((r for r in rows or [] if r.get("fp8") == key_fingerprint(raw_key)), None)
+        if row is not None:
+            usable = row.get("usable") if isinstance(row.get("usable"), bool) else None
+            return PushResult("pushed", "already on the proxy (409)", usable, _safe_text(row.get("why")))
+        return PushResult("failed", "proxy HTTP 409 and it does not list this key")
+    why = f"proxy HTTP {status}" + (f": {said}" if said else "")
+    return PushResult("retry" if status >= 500 or status == 429 else "failed", why)
 
 
 def _credit_user(email: str) -> str:
     return email.split("@")[0]
 
 
-def _live_grant(c_org: ConsoleOrg) -> CreditGrant | None:
-    """The granted credit a key would spend: the soonest-expiring one with money left."""
-    live = [g for g in c_org.grants if g.kind == "promo" and g.remaining_usd > 0]
-    return live[0] if live else None
+# What one credit cycle adds to a claim: archived to ``history`` when the next cycle starts.
+_CYCLE_FIELDS = ("cycle", "keyName", "keyId", "keyLast4", "keySha8", "dpapi", "pushed", "pushedSha8",
+                 "pushedAt", "prodUsable", "prodWhy", "grantUsd", "creditUsd", "expiresAt", "grantedAt",
+                 "lastGrantAt", "cycleStartedAt", "cycleDueAt", "cycleSince")
+
+
+def _cycle_grant(c_org: ConsoleOrg, claim: dict) -> CreditGrant | None:
+    """The granted credit this cycle's key is for: the newest one with money left
+    that no earlier cycle of the claim already used."""
+    spent_at = set(claim.get("spentGrants") or [])
+    spent_exp = set(claim.get("spentExpiries") or [])
+    live = [g for g in c_org.grants if g.kind == "promo" and g.remaining_usd > 0
+            and not (g.granted_at and g.granted_at in spent_at)
+            and not (g.expires_at and g.expires_at in spent_exp)]
+    since = _ts(claim.get("cycleSince"))
+    if since is not None:
+        # A renewal's key is for the new credit: a grant from before it is last month's. (The
+        # Console dates a grant at or after its period's start: #8, read 2026-12-02.)
+        live = [g for g in live if _ts(g.granted_at) is None or _ts(g.granted_at) >= since]
+    live.sort(key=lambda g: g.granted_at or "")
+    return live[-1] if live else None
+
+
+_GRANT_WAIT_H = 72.0
+
+
+def _grant_wait(claim: dict) -> str:
+    """Said while the Console shows no credit yet; a failure once that has lasted three days."""
+    since = _ts(claim.get("cycleStartedAt") or claim.get("linkedAt"))
+    # Counted from the link, not from the next date claude.ai names: a linked plan gets its
+    # first credit at once (#8: linked and granted 2026-11-27, next credit 2026-12-08), so one
+    # still missing after three days is worth a look even with a date ahead.
+    if since is not None and (_now() - since).total_seconds() > _GRANT_WAIT_H * 3600:
+        # The same words every hour: one notice, not one per run.
+        raise ConsoleError(
+            f"no credit granted since {_utc(since.isoformat())} (over {_GRANT_WAIT_H:.0f} h): "
+            "check the org's Billing page in the Console"
+        )
+    return "credit not granted yet"
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ts(iso: object) -> datetime | None:
+    if not isinstance(iso, str) or not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _cycle_names(email: str, claim: dict) -> tuple[str, str, str]:
+    """``(Console key name, DPAPI name, proxy label)`` of the claim's current cycle.
+
+    The first credit keeps the plain names; a renewal adds the day its
+    credit was granted, since a key file is never overwritten and the proxy
+    stores each key once.
+    """
+    user = _credit_user(email)
+    tail = f"-{claim['cycle']}" if claim.get("cycle") else ""
+    return f"orf-{user}{tail}", f"anthropic-credit-{user}{tail}", proxy_name(f"{user}{tail}")
 
 
 def _claim_key(sw, num: str, email: str, claim: dict, args, ctx: dict) -> tuple[bool, str]:
     """Make (or find) the claimed credit's key in DPAPI: ``(ready, what happened)``."""
-    user = _credit_user(email)
-    name, dpapi_name = f"orf-{user}", f"anthropic-credit-{user}"
+    name, dpapi_name, _label = _cycle_names(email, claim)
     dest = _DPAPI_DIR / f"{dpapi_name}.dpapi"
     if claim.get("wrongOrgKeyId"):
         raise ConsoleError(
@@ -1987,9 +2146,10 @@ def _claim_key(sw, num: str, email: str, claim: dict, args, ctx: dict) -> tuple[
     if not target:
         raise ConsoleError(f"{email}'s Console login does not list the linked org {claim.get('consoleOrgId')}")
     c_org = read_org(ckey, target[0])
-    grant = _live_grant(c_org)
+    grant = _cycle_grant(c_org, claim)
     if grant is not None:
-        claim.update(grantUsd=grant.granted_usd, expiresAt=grant.expires_at)
+        claim.update(grantUsd=grant.granted_usd, creditUsd=grant.remaining_usd,
+                     expiresAt=grant.expires_at, grantedAt=grant.granted_at)
     named = [k for k in c_org.keys if k.status == "active" and k.name == name]
     if dest.exists():
         # A run that stopped between saving the key and noting it: adopt the key if it is this org's.
@@ -1998,7 +2158,7 @@ def _claim_key(sw, num: str, email: str, claim: dict, args, ctx: dict) -> tuple[
             raise ConsoleError(f"{dest} exists but is not an active key of {c_org.name}: not overwritten")
         claim.update(keyName=name, keyLast4=raw[-4:], keySha8=key_fingerprint(raw), dpapi=dpapi_name)
         if grant is None and not claim.get("expiresAt"):
-            return False, f"key {name} …{raw[-4:]} in dpapi; credit not granted yet: sent on a later run"
+            return False, f"key {name} …{raw[-4:]} in dpapi; {_grant_wait(claim)}: sent on a later run"
         return True, f"key {name} …{raw[-4:]} in dpapi"
     if named:
         raise ConsoleError(
@@ -2006,7 +2166,7 @@ def _claim_key(sw, num: str, email: str, claim: dict, args, ctx: dict) -> tuple[
             f"aswap console revoke-key {num} {named[0].id} --yes, then run this again"
         )
     if grant is None:
-        return False, "credit not granted yet: the key is made on a later run"
+        return False, f"{_grant_wait(claim)}: the key is made on a later run"
     others = {o["uuid"] for o in api_orgs(orgs)} - {c_org.uuid}
     made = create_key(sw.backup_dir, email, ckey, c_org.uuid, name, other_orgs=others, chrome=args.chrome)
     raw = made.pop("raw_key")
@@ -2030,23 +2190,306 @@ def _claim_pushed(claim: dict) -> bool:
     return bool(claim.get("keySha8")) and claim.get("pushedSha8") == claim.get("keySha8")
 
 
+class ClaimRetry(ConsoleError):
+    """This run could not finish a step that a later run will: nobody is needed."""
+
+
 def _claim_push(email: str, claim: dict) -> tuple[bool, str]:
-    """Send the claimed key to the proxy: ``(nothing left to retry, what happened)``."""
+    """Send the claimed key to the proxy: ``(the proxy has it, what happened)``."""
     if _claim_pushed(claim):
         return True, "proxy: already has it"
     raw = dpapi_decrypt_key(claim["dpapi"])
     if key_fingerprint(raw) != claim.get("keySha8"):
         raise ConsoleError(f"the key in dpapi {claim['dpapi']} is not the one made for {email}")
-    result, why = push_paid_key(
-        raw, label=_credit_user(email), org=claim.get("consoleOrgName"),
+    pushed = push_paid_key(
+        raw, label=_cycle_names(email, claim)[2], org=claim.get("consoleOrgId") or "",
         expires_at=claim.get("expiresAt"), grant_usd=claim.get("grantUsd"),
+        credit_usd=claim.get("creditUsd"),
     )
-    if result == "pushed":
-        claim.update(pushed=True, pushedSha8=claim["keySha8"], pushedAt=bs._now_iso())
-        return True, f"proxy: pushed ({why})"
-    if result == "pending":
-        return True, f"proxy: PENDING, {why}; the key stays in dpapi and a later run sends it"
-    raise ConsoleError(f"proxy: push failed, {why}; the key stays in dpapi")
+    if pushed.result == "pushed":
+        claim.update(pushed=True, pushedSha8=claim["keySha8"], pushedAt=bs._now_iso(),
+                     prodUsable=pushed.usable, prodWhy=pushed.usable_why)
+        claim.pop("pushPending", None)
+        return True, f"proxy: pushed ({pushed.why})"
+    if pushed.result == "pending":
+        claim["pushPending"] = pushed.why
+        return False, f"proxy: PENDING, {pushed.why}; the key stays in dpapi and a later run sends it"
+    if pushed.result == "retry":
+        raise ClaimRetry(f"proxy: push not done, {pushed.why}; the key stays in dpapi for the next run")
+    raise ConsoleError(f"proxy: push failed, {pushed.why}; the key stays in dpapi")
+
+
+def _cycle_done(claim: dict, push: bool) -> bool:
+    """Nothing is left to do for the claim's current credit."""
+    if claim.get("adopted") and not claim.get("cycle"):
+        return True  # linked before claim-due existed: its first key is not this command's
+    return bool(claim.get("keySha8") and claim.get("expiresAt") and (_claim_pushed(claim) or not push))
+
+
+def _new_grant(claim: dict, state: CreditLink) -> datetime | None:
+    """When the credit after the one the claim's key is for began, or ``None`` (there is none yet).
+
+    claude.ai says it twice: the last grant's period start moves on, and
+    the date of the next credit, once passed, is replaced by a later one.
+    Either is enough; the second covers a ``link-state`` that is slow to
+    name the new grant. The two dates of one renewal lie hours apart, in
+    either order, so a date counts as another credit only when it is weeks
+    past the renewal already under way.
+    """
+    if not _cycle_done(claim, False):
+        return None
+    new, old = _ts(state.last_grant_at), _ts(claim.get("lastGrantAt"))
+    # The renewal under way, by its date and by the grant its key was really made for: a cycle
+    # whose key was made late is for a later grant than its date says.
+    current = _ts(claim.get("cycleDueAt"))
+    granted = _ts(claim.get("grantedAt"))
+
+    def later(when: datetime) -> bool:
+        # Weeks past the renewal under way, and not a date of the present key's own grant
+        # (a grant's dates are never more than two days after it).
+        return ((current is None or when - current > _CYCLE_APART)
+                and (granted is None or when - granted > timedelta(days=2)))
+
+    # Without a noted last grant the period start says nothing (it may be the present key's own).
+    # For a credit followed from a later day on, a period start from before that day is the
+    # credit it already had, catching up.
+    adopted = _ts(claim.get("adoptedAt")) if current is None else None
+    if ("lastGrantAt" in claim and new is not None and (old is None or new > old) and later(new)
+            and not (adopted is not None and old is not None and new <= adopted)):
+        return new
+    due, nxt = _ts(claim.get("nextGrantAt")), _ts(state.next_grant_at)
+    if due is not None and nxt is not None and due <= _now() and nxt > due and later(due):
+        return due
+    return None
+
+
+_CYCLE_APART = timedelta(days=20)  # credits are monthly
+
+
+def _start_cycle(claim: dict, state: CreditLink, stamp: datetime) -> None:
+    """Close the claim's credit and open the next: the old key's fields go to ``history``."""
+    done = {k: claim.pop(k) for k in _CYCLE_FIELDS if k in claim}
+    if done.get("keySha8"):
+        claim.setdefault("history", []).append(done)
+    for name, bucket in (("grantedAt", "spentGrants"), ("expiresAt", "spentExpiries")):
+        if done.get(name):
+            claim.setdefault(bucket, []).append(done[name])
+    claim.pop("pushPending", None)
+    claim.update(cycle=stamp.strftime("%Y%m%d"), cycleDueAt=stamp.isoformat(),
+                 cycleSince=(stamp - timedelta(days=2)).isoformat(), cycleStartedAt=_now().isoformat(),
+                 lastGrantAt=state.last_grant_at or done.get("lastGrantAt") or "")
+
+
+# --- notices ---------------------------------------------------------------------------
+#
+# A notice is one line for a person: a credit can be claimed tomorrow, a credit
+# was claimed, a claim failed and needs someone. It goes to the magent widget
+# (needs-you.ps1) and to the AI proxy's alert emails (POST /api/admin/notice).
+# Each is recorded under ``_notices`` in console_claims.json by account and
+# event, with what each channel did, so no run sends one a second time; a
+# channel that could not take it is tried again by later runs for three days.
+# A line holds an email, amounts, dates and a key's 8-hex fingerprint: never a
+# key, a session or an admin key.
+
+NOTICES_KEY = "_notices"
+NOTICE_SCRIPT_ENV = "ASWAP_NOTICE_SCRIPT"
+NOTICE_NAME_ENV = "ASWAP_NOTICE_NAME"
+DEFAULT_NOTICE_NAME = "openrouterfree-misc"
+_PROXY_NOTICE = "/api/admin/notice"
+_NOTICE_RETRY_S = 3 * 86400.0
+_NOTICE_KEEP_S = 120 * 86400.0
+_NOTICE_QUIET_S = 86400.0  # the same failure, fixed and back within a day, is not sent again
+_REMIND_AHEAD = timedelta(hours=24)
+_PLAN_CREDIT_USD = {"Ultra": "200"}  # Team's credit depends on the seats: only the Billing read knows it
+_WIDGET_REASON = {"reminder": "Credit claimable tomorrow", "success": "Credit claimed",
+                  "warning": "Credit key needs a look", "failure": "Credit claim failed"}
+
+
+def _usd(value: object) -> str:
+    """``$200`` or ``$133.23``; ``unknown`` rather than a guess."""
+    try:
+        amount = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "unknown"
+    return f"${amount:.0f}" if amount == int(amount) else f"${amount:.2f}"
+
+
+def _note(key: str, kind: str, line: str, need: int = 1) -> dict:
+    return {"key": key, "kind": kind, "line": _safe_text(line, 300), "need": need}
+
+
+def _remind_note(email: str, when_iso: str | None, amount: str, *, renewal: bool) -> list[dict]:
+    """The one reminder of a credit that can be claimed within a day."""
+    when = _ts(when_iso)
+    now = _now()
+    if when is None or not now < when <= now + _REMIND_AHEAD:
+        return []
+    day = "tomorrow" if when.date() != now.date() else "today"
+    what = "next credit" if renewal else "credit"
+    about = f"about {amount}" if amount != "unknown" else "amount unknown"
+    return [_note(f"remind:{when.strftime('%Y%m%dT%H%M')}", "reminder",
+                  f"{email} {what} claimable {day} at {when.strftime('%H:%MZ')}, {about}")]
+
+
+def _plan_credit(key: str, org: str, state: CreditLink) -> str:
+    """What the plan's credit is worth: what Billing says, else the plan's fixed amount, else unknown."""
+    if state.monthly_credit_usd:
+        return _usd(state.monthly_credit_usd)
+    try:
+        mine = [o for o in bs.fetch_organizations(key) if o.get("uuid") == org]
+    except bs.BillingSessionError:
+        return "unknown"
+    return _usd(_PLAN_CREDIT_USD.get(plan_name(mine[0] if mine else None) or ""))
+
+
+def _claimed_notes(email: str, claim: dict, push: bool) -> list[dict]:
+    """The notice of a credit whose key exists: live on prod, or why it is not there yet."""
+    fp8 = claim.get("keySha8")
+    if not (fp8 and claim.get("expiresAt")):
+        return []
+    head = f"{email} claimed {_usd(claim.get('grantUsd'))}, key"
+    until = f"expires {_utc(claim.get('expiresAt'))[:10]}"
+    if _claim_pushed(claim):
+        if claim.get("prodUsable") is False:
+            why = claim.get("prodWhy") or "no reason given"
+            return [_note(f"claimed:{fp8}", "warning", f"{head} stored on prod ({fp8}) but not usable: {why}; {until}")]
+        live = "live on prod" if claim.get("prodUsable") else "on prod"
+        return [_note(f"claimed:{fp8}", "success", f"{head} {live} ({fp8}), {until}")]
+    if not push:
+        return [_note(f"saved:{fp8}", "success", f"{head} saved ({fp8}), not sent to prod (no --push-proxy), {until}")]
+    why = claim.get("pushPending") or "not sent yet"
+    return [_note(f"waiting:{fp8}", "warning", f"{head} saved ({fp8}), waiting for prod: {why}; {until}")]
+
+
+def _needed(text: str, num: str) -> str:
+    """What a person has to do about a failure, when the failure does not already say."""
+    if "aswap login" in text or "aswap console" in text or "check it" in text or "check the" in text:
+        return ""
+    if "no linkable org" in text:
+        return f"no Console org: run aswap login {num} -c, then the next run links it"
+    if "sign-in stopped" in text:
+        return f"sign in to the Console by hand: aswap login {num} -c"
+    return f"run aswap console claim-due {num} (a dry run) and read what it says"
+
+
+def _fail_note(email: str, num: str, text: str, need: int) -> dict:
+    reason = _safe_text(text, 200)
+    todo = _needed(text, num)
+    line = f"{email} (#{num}) credit claim failed: {reason}" + (f". Needed: {todo}" if todo else "")
+    return _note("fail:" + hashlib.sha256(reason.encode()).hexdigest()[:8], "failure", line, need)
+
+
+def _widget_supported() -> bool:
+    return os.name == "nt"
+
+
+def send_widget_notice(kind: str, reason: str, details: str) -> str:
+    """One alert in the magent widget: ``"sent"``, ``"pending"`` (try again) or ``"off"`` (no widget here).
+
+    ``attention`` for a reminder or a claim, ``blocker`` for a failure that
+    needs a person. Never ``-Force`` or ``-Blink``. The texts are passed as
+    arguments of ``-File``, which PowerShell takes as they are (``$200``
+    stays ``$200``).
+    """
+    script = Path(os.environ.get(NOTICE_SCRIPT_ENV) or Path.home() / ".claude" / "scripts" / "needs-you.ps1")
+    if not _widget_supported() or not script.is_file():
+        return "off"
+    cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+           "-Name", os.environ.get(NOTICE_NAME_ENV) or DEFAULT_NOTICE_NAME,
+           "-Kind", "blocker" if kind == "failure" else "attention",
+           "-Reason", reason, "-Details", details]
+    try:
+        done = subprocess.run(cmd, capture_output=True, timeout=45, stdin=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return "pending"
+    return "sent" if done.returncode == 0 else "pending"
+
+
+def send_mail_notice(subject: str, body: str, kind: str) -> str:
+    """One alert email through the AI proxy: ``"sent"``, ``"pending"`` (try again) or ``"refused"``."""
+    admin = _proxy_admin_key()
+    if not admin:
+        return "pending"
+    headers = {"Authorization": f"Bearer {admin}", "Content-Type": "application/json",
+               "Accept": "application/json", "User-Agent": "aswap-claim-due"}
+    payload = json.dumps({"subject": subject[:150], "body": body[:4000], "kind": kind})
+    try:
+        status, _text = bs._http_get(_proxy_base() + _PROXY_NOTICE, headers, 30.0, payload)
+    except (bs.BillingSessionError, endpoints.EndpointOverrideError):
+        return "pending"
+    if status == 200:
+        return "sent"  # sent now, or the proxy had already sent this very subject
+    return "refused" if status == 400 else "pending"
+
+
+def _notice_record(notices: dict, email: str, note: dict) -> dict | None:
+    """The record a note is delivered from, or ``None`` when it must not go out (yet, or again)."""
+    name = f"{email}|{note['key']}"
+    now = time.time()
+    rec = notices.get(name)
+    if rec is not None and rec.get("clearedAt"):
+        if now - float(rec.get("ts") or 0) < _NOTICE_QUIET_S:
+            rec.pop("clearedAt")  # the same trouble is back within a day: already told
+        else:
+            rec = None
+    if rec is None:
+        rec = notices[name] = {"at": bs._now_iso(), "ts": now, "kind": note["kind"], "line": note["line"], "seen": 0}
+    if int(rec.get("seen") or 0) < note["need"]:
+        rec["seen"] = int(rec.get("seen") or 0) + 1  # counted up to the run that sends it, no further
+    return rec if rec["seen"] >= note["need"] else None
+
+
+def _deliver(rec: dict, email: str, num: str) -> str:
+    """Send what a notice still owes on each channel; returns what was done now ("" = nothing)."""
+    owed = [c for c, final in (("widget", ("sent", "off")), ("mail", ("sent", "refused"))) if rec.get(c) not in final]
+    if not owed:
+        return ""
+    if time.time() - float(rec.get("ts") or 0) > _NOTICE_RETRY_S:
+        if rec.get("gaveUp"):
+            return ""
+        rec["gaveUp"] = True
+        return f"given up after three days: {', '.join(owed)} never took it"
+    did = []
+    if rec.get("widget") not in ("sent", "off"):
+        rec["widget"] = send_widget_notice(rec["kind"], f"{_WIDGET_REASON[rec['kind']]}: {_credit_user(email)}",
+                                           rec["line"])
+        did.append(f"widget {rec['widget']}")
+    if rec.get("mail") not in ("sent", "refused"):
+        body = f"{rec['line']}\n\nAccount #{num}. Sent by aswap console claim-due."
+        rec["mail"] = send_mail_notice(rec["line"], body, rec["kind"])
+        did.append(f"mail {rec['mail']}")
+    return ", ".join(did)
+
+
+def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dict], *, clean: bool) -> None:
+    """Record and send one account's notices of this run."""
+    if getattr(args, "no_notify", False):
+        return
+    if not args.yes:
+        known = claims.get(NOTICES_KEY) or {}
+        for note in notes:
+            if note["need"] == 1 and f"{email}|{note['key']}" not in known:
+                print(dimmed(f"     notice (dry run, not sent): {note['line']}"))
+        return
+    notices = claims.setdefault(NOTICES_KEY, {})
+    before = json.dumps(notices, sort_keys=True)
+    now = time.time()
+    if clean:
+        for name, rec in notices.items():
+            if name.startswith(f"{email}|fail:") and not rec.get("clearedAt"):
+                rec["clearedAt"] = bs._now_iso()
+    # Old records go, but never one whose notice this run still names: it would be sent again.
+    live = {f"{email}|{note['key']}" for note in notes}
+    for name in [n for n, r in notices.items() if n.startswith(f"{email}|") and n not in live
+                 and now - float(r.get("ts") or 0) > _NOTICE_KEEP_S]:
+        del notices[name]
+    for note in notes:
+        rec = _notice_record(notices, email, note)
+        did = _deliver(rec, email, num) if rec is not None else ""
+        if did:
+            print(dimmed(f"     notice: {rec['line']} ({did})"))
+    if json.dumps(notices, sort_keys=True) != before:
+        _claims_save(sw.backup_dir, claims)
 
 
 def _claim_finish(sw, num: str, email: str, claims: dict, args, ctx: dict) -> str:
@@ -2057,10 +2500,75 @@ def _claim_finish(sw, num: str, email: str, claims: dict, args, ctx: dict) -> st
     try:
         ready, text = _claim_key(sw, num, email, claim, args, ctx)
         if ready and args.push_proxy:
-            text += "; " + _claim_push(email, claim)[1]
+            try:
+                text += "; " + _claim_push(email, claim)[1]
+            except ClaimRetry as e:
+                raise ClaimRetry(f"{text}; {e}") from None  # the line still says what was made
     finally:
         _claims_save(sw.backup_dir, claims)
+    ctx["notes"] += _claimed_notes(email, claim, args.push_proxy)
     return text
+
+
+def _claim_linked(sw, num: str, email: str, state: CreditLink, args, claims: dict, ctx: dict) -> str:
+    """An account whose credit is linked: nothing, the rest of its claim, or its monthly renewal."""
+    claim = claims.get(email)
+    ours = claim is not None and state.console_org_id in (claim.get("consoleOrgId"), claim.get("intendedOrgId"))
+    if claim is not None and not ours:
+        raise ConsoleError(
+            f"the credit is linked to {state.console_org_name} ({state.console_org_id}), not the org "
+            f"this run meant to link ({claim.get('consoleOrgId') or claim.get('intendedOrgId')}): "
+            "a link is permanent, check it by hand"
+        )
+    held = bool(state.grants_held_reason)
+    if not held:
+        ctx["notes"] += _remind_note(email, state.next_grant_at, _usd(state.monthly_credit_usd), renewal=True)
+    if claim is None:
+        # Linked before claim-due existed: followed from here on, so its next monthly credit gets
+        # a key and reaches the proxy with no hands. Its present key is not this command's.
+        if args.yes and args.dpapi:
+            claims[email] = {"number": num, "adopted": True, "consoleOrgId": state.console_org_id,
+                             "consoleOrgName": state.console_org_name, "linkedAt": state.linked_at,
+                             "monthlyCreditUsd": state.monthly_credit_usd,
+                             "lastGrantAt": state.last_grant_at or "", "adoptedAt": _now().isoformat(),
+                             # A date already passed belongs to the credit its present key serves.
+                             "nextGrantAt": state.next_grant_at
+                             if (_ts(state.next_grant_at) or _now()) > _now() else None}
+            _claims_save(sw.backup_dir, claims)
+        return f"skipped: already {_credit_text(state, None)}"
+    fresh = {}
+    if not claim.get("consoleOrgId"):
+        # Linked by a run here that stopped before it could note the result.
+        fresh.update(consoleOrgId=state.console_org_id, consoleOrgName=state.console_org_name,
+                     linkedAt=state.linked_at, monthlyCreditUsd=state.monthly_credit_usd)
+    # The dates a renewal is read from are only moved on by a run that looked for one: a run
+    # with no --dpapi, or while the credit is held, must not use up the sign of a new credit.
+    looked = bool(args.dpapi) and not held
+    renewed = _new_grant(claim, state) if looked else None
+    if renewed is not None:
+        if not args.yes:
+            return (f"linked to {state.console_org_name}; new credit granted {_utc(renewed.isoformat())}: would "
+                    "make its key" + (" and push it to the proxy" if args.push_proxy else ""))
+        _start_cycle(claim, state, renewed)
+    elif looked and state.last_grant_at and claim.get("keySha8") and (
+            "lastGrantAt" not in claim or (_ts(state.last_grant_at) or _now()) > (_ts(claim["lastGrantAt"]) or _now())):
+        fresh["lastGrantAt"] = state.last_grant_at  # the grant the present key is for
+    # Only a date still ahead is noted: one already passed is the sign being waited for, or
+    # belongs to the credit the present key serves.
+    if (looked and claim.get("nextGrantAt") != state.next_grant_at
+            and (_ts(state.next_grant_at) or _now()) > _now()):
+        fresh["nextGrantAt"] = state.next_grant_at
+    if args.yes and (fresh or renewed is not None):
+        claim.update(fresh)
+        _claims_save(sw.backup_dir, claims)
+    if not args.dpapi or _cycle_done(claim, args.push_proxy):
+        ctx["notes"] += _claimed_notes(email, claim, args.push_proxy)
+        return f"skipped: already {_credit_text(state, None)}"
+    name = _cycle_names(email, claim)[0]
+    if not args.yes:
+        return (f"linked to {state.console_org_name} by an earlier run; would finish: key {name}"
+                + (" and the proxy push" if args.push_proxy else ""))
+    return f"linked to {state.console_org_name} earlier; " + _claim_finish(sw, num, email, claims, args, ctx)
 
 
 def _claim_one(sw, num: str, email: str, org: str, args, claims: dict, ctx: dict) -> str:
@@ -2077,30 +2585,13 @@ def _claim_one(sw, num: str, email: str, org: str, args, claims: dict, ctx: dict
         if args.yes:
             raise ConsoleError(f"claude.ai session expired (aswap login {num} --auto)") from None
         return f"skipped: claude.ai session expired (aswap login {num} --auto)"
-    claim = claims.get(email)
     if state.status == "linked":
-        # Ours: linked by a run here, even one that stopped before it could note the result.
-        ours = claim is not None and state.console_org_id in (claim.get("consoleOrgId"),
-                                                              claim.get("intendedOrgId"))
-        if claim is not None and not ours:
-            raise ConsoleError(
-                f"the credit is linked to {state.console_org_name} ({state.console_org_id}), not the org "
-                f"this run meant to link ({claim.get('consoleOrgId') or claim.get('intendedOrgId')}): "
-                "a link is permanent, check it by hand"
-            )
-        if ours and not claim.get("consoleOrgId") and args.yes:
-            claim.update(consoleOrgId=state.console_org_id, consoleOrgName=state.console_org_name,
-                         linkedAt=state.linked_at, monthlyCreditUsd=state.monthly_credit_usd)
-            _claims_save(sw.backup_dir, claims)
-        todo = ours and args.dpapi and not (claim.get("keySha8") and claim.get("expiresAt")
-                                            and (_claim_pushed(claim) or not args.push_proxy))
-        if not todo:
-            return f"skipped: already {_credit_text(state, None)}"
-        if not args.yes:
-            return (f"linked to {state.console_org_name} by an earlier run; would finish: key orf-"
-                    f"{_credit_user(email)}" + (" and the proxy push" if args.push_proxy else ""))
-        return f"linked to {state.console_org_name} earlier; " + _claim_finish(sw, num, email, claims, args, ctx)
+        return _claim_linked(sw, num, email, state, args, claims, ctx)
     if state.status != "eligible":
+        if state.reason == "tenure_pending":
+            when = _ts(state.eligible_from)
+            if when is not None and _now() < when <= _now() + _REMIND_AHEAD:
+                ctx["notes"] += _remind_note(email, state.eligible_from, _plan_credit(key, org, state), renewal=False)
         return f"skipped: {_credit_text(state, None)}"
     store = session_store(sw.backup_dir)
     has_console = bs.session_usable(store.get(_identity(email)))
@@ -2125,13 +2616,14 @@ def _claim_one(sw, num: str, email: str, org: str, args, claims: dict, ctx: dict
     _claims_save(sw.backup_dir, claims)
     after = send_link(sw, num, email, org, key, state, pick, chrome=args.chrome, out=ctx["out"])
     claims[email].update(consoleOrgId=after.console_org_id, consoleOrgName=after.console_org_name,
-                         linkedAt=after.linked_at, monthlyCreditUsd=after.monthly_credit_usd)
+                         linkedAt=after.linked_at, monthlyCreditUsd=after.monthly_credit_usd,
+                         nextGrantAt=after.next_grant_at)
     _claims_save(sw.backup_dir, claims)
     return f"LINKED to {after.console_org_name}; " + _claim_finish(sw, num, email, claims, args, ctx)
 
 
 def _claim_due(sw, args) -> None:
-    """Link every plan whose credit is linkable now, make its key, hand it to the proxy."""
+    """Link every plan whose credit is linkable now, make each credit's key, hand it to the proxy."""
     if args.dpapi and not _dpapi_supported():
         raise ConsoleError("DPAPI encryption is only available on Windows")
     if args.push_proxy:
@@ -2146,27 +2638,40 @@ def _claim_due(sw, args) -> None:
         sys.exit(1)
 
 
+# How many runs in a row must fail the same way before a person is told: at once when
+# it needs one, later for what a later run usually gets past by itself.
+_NEED_NOW, _NEED_ODD, _NEED_RETRY = 1, 3, 6
+
+
 def _claim_run(sw, args) -> int:
     claims = _claims_load(sw.backup_dir)
-    ctx = {"no_login": args.no_login, "logins": 0, "out": print}
+    ctx = {"no_login": args.no_login, "logins": 0, "out": print, "notes": []}
     failed = 0
     for num, email, org in _accounts(sw, args.accounts):
         if _excluded(num):
             print(f"  #{num} {email}: skipped: never touched by batch operations")
             continue
+        ctx["notes"] = []
+        trouble: tuple[str, int] | None = None
         try:
             text = _claim_one(sw, num, email, org, args, claims, ctx)
+        except ClaimRetry as e:
+            trouble = (str(e), _NEED_RETRY)
+            text = f"waiting: {e}"
         except bs.LoginWall as e:
             if e.kind in bs.WALL_STOPS_RUN:
                 ctx["no_login"] = True  # about this machine, not the account
             failed += 1
             text = f"FAILED: Console sign-in stopped ({e.kind}): {e}"
+            trouble = (text[8:], _NEED_NOW)
         except (bs.BillingSessionError, FileNotFoundError) as e:
             failed += 1
             text = "FAILED: " + (str(e) if not isinstance(e, FileNotFoundError) else f"not found: {e}")
+            trouble = (text[8:], _NEED_NOW if isinstance(e, (ConsoleError, FileNotFoundError)) else _NEED_ODD)
         except Exception as e:  # noqa: BLE001 - one account's surprise must not cost the others their claim
             failed += 1
             text = f"FAILED: unexpected {type(e).__name__} (run with --debug on this account to see it)"
+            trouble = (f"unexpected {type(e).__name__}", _NEED_ODD)
             if getattr(args, "debug", False):
                 raise
         line = f"  #{num} {email}: {text}"
@@ -2176,6 +2681,13 @@ def _claim_run(sw, args) -> int:
             print(dimmed(line))
         else:
             print(accent(line))
+        notes = list(ctx["notes"])
+        if trouble is not None:
+            notes.append(_fail_note(email, num, *trouble))
+        try:
+            _claim_notices(sw, claims, args, num, email, notes, clean=trouble is None)
+        except Exception as e:  # noqa: BLE001 - a notice that cannot go out never costs a claim
+            warning(f"     notice not sent ({type(e).__name__})")
         sys.stdout.flush()
     return failed
 
@@ -2363,7 +2875,8 @@ def console_command(argv: list[str]) -> None:
     p.add_argument("--no-login", action="store_true", help="--org auto: never sign in to the Console")
     p.add_argument("--chrome", metavar="PATH")
     p = sub.add_parser("claim-due",
-                       help="link every credit that is linkable now, make its key, hand it to the proxy (hourly-safe)")
+                       help="link every credit that is linkable now, make each credit's key (the first and every "
+                            "monthly renewal), hand it to the proxy, send the notices (hourly-safe)")
     p.add_argument("accounts", nargs="*", metavar="NUM|EMAIL", help="default: every account")
     p.add_argument("--yes", action="store_true", help="do it (without: say what would be done)")
     p.add_argument("--dpapi", action="store_true",
@@ -2372,6 +2885,8 @@ def console_command(argv: list[str]) -> None:
                    help="POST the new key to the AI proxy's paid-keys admin route (needs --dpapi; "
                         "admin key from ORF_ADMIN_KEY or PROD_ADMIN_API_KEY)")
     p.add_argument("--no-login", action="store_true", help="never sign in to the Console")
+    p.add_argument("--no-notify", action="store_true",
+                   help="send no notice (widget alert, proxy alert email) for reminders, claims and failures")
     p.add_argument("--chrome", metavar="PATH")
     p = sub.add_parser("extract-keys",
                         help="show credit and keys for every account; create missing keys into --dir or --dpapi")
