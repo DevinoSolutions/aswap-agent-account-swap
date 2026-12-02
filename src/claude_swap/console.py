@@ -2089,6 +2089,9 @@ _GRANT_WAIT_H = 72.0
 def _grant_wait(claim: dict) -> str:
     """Said while the Console shows no credit yet; a failure once that has lasted three days."""
     since = _ts(claim.get("cycleStartedAt") or claim.get("linkedAt"))
+    # Counted from the link, not from the next date claude.ai names: a linked plan gets its
+    # first credit at once (#8: linked and granted 2026-11-27, next credit 2026-12-08), so one
+    # still missing after three days is worth a look even with a date ahead.
     if since is not None and (_now() - since).total_seconds() > _GRANT_WAIT_H * 3600:
         # The same words every hour: one notice, not one per run.
         raise ConsoleError(
@@ -2239,20 +2242,23 @@ def _new_grant(claim: dict, state: CreditLink) -> datetime | None:
     # The renewal under way, by its date and by the grant its key was really made for: a cycle
     # whose key was made late is for a later grant than its date says.
     current = _ts(claim.get("cycleDueAt"))
-    if current is not None and (_ts(claim.get("grantedAt")) or current) > current:
-        current = _ts(claim.get("grantedAt"))
+    granted = _ts(claim.get("grantedAt"))
 
     def later(when: datetime) -> bool:
-        return current is None or when - current > _CYCLE_APART
+        # Weeks past the renewal under way, and not a date of the present key's own grant
+        # (a grant's dates are never more than two days after it).
+        return ((current is None or when - current > _CYCLE_APART)
+                and (granted is None or when - granted > timedelta(days=2)))
 
     # Without a noted last grant the period start says nothing (it may be the present key's own).
-    if "lastGrantAt" in claim and new is not None and (old is None or new > old) and later(new):
+    # For a credit followed from a later day on, a period start from before that day is the
+    # credit it already had, catching up.
+    adopted = _ts(claim.get("adoptedAt")) if current is None else None
+    if ("lastGrantAt" in claim and new is not None and (old is None or new > old) and later(new)
+            and not (adopted is not None and old is not None and new <= adopted)):
         return new
     due, nxt = _ts(claim.get("nextGrantAt")), _ts(state.next_grant_at)
-    # A date the present key's own grant came on (or after) was that grant's, not a new one's.
-    granted = _ts(claim.get("grantedAt"))
-    own = granted is not None and due is not None and granted > due - timedelta(days=2)
-    if due is not None and nxt is not None and due <= _now() and nxt > due and later(due) and not own:
+    if due is not None and nxt is not None and due <= _now() and nxt > due and later(due):
         return due
     return None
 
@@ -2524,7 +2530,7 @@ def _claim_linked(sw, num: str, email: str, state: CreditLink, args, claims: dic
             claims[email] = {"number": num, "adopted": True, "consoleOrgId": state.console_org_id,
                              "consoleOrgName": state.console_org_name, "linkedAt": state.linked_at,
                              "monthlyCreditUsd": state.monthly_credit_usd,
-                             "lastGrantAt": state.last_grant_at or "",
+                             "lastGrantAt": state.last_grant_at or "", "adoptedAt": _now().isoformat(),
                              # A date already passed belongs to the credit its present key serves.
                              "nextGrantAt": state.next_grant_at
                              if (_ts(state.next_grant_at) or _now()) > _now() else None}
@@ -2547,7 +2553,10 @@ def _claim_linked(sw, num: str, email: str, state: CreditLink, args, claims: dic
     elif looked and state.last_grant_at and claim.get("keySha8") and (
             "lastGrantAt" not in claim or (_ts(state.last_grant_at) or _now()) > (_ts(claim["lastGrantAt"]) or _now())):
         fresh["lastGrantAt"] = state.last_grant_at  # the grant the present key is for
-    if looked and state.next_grant_at and claim.get("nextGrantAt") != state.next_grant_at:
+    # Only a date still ahead is noted: one already passed is the sign being waited for, or
+    # belongs to the credit the present key serves.
+    if (looked and claim.get("nextGrantAt") != state.next_grant_at
+            and (_ts(state.next_grant_at) or _now()) > _now()):
         fresh["nextGrantAt"] = state.next_grant_at
     if args.yes and (fresh or renewed is not None):
         claim.update(fresh)

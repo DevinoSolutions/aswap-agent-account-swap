@@ -1756,11 +1756,57 @@ class TestRenewalEdges:
                                                                  nxt="2027-01-06T17:40:00Z")},
                    grants=(GRANT, GRANT_2))
         w.run()
+        _at(monkeypatch, "2027-01-06T19:00:00")
+        w.run()  # the next hour, the date still the passed one: it is not noted now either
         assert w.claims()["done@x.com"]["nextGrantAt"] is None
+        _at(monkeypatch, "2027-01-06T20:00:00")
         w.states["done@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
         w.run()
         w.run()
         assert w.created == []
+
+    def test_an_account_adopted_before_its_period_start_catches_up_gets_no_second_key(self, tmp_path, monkeypatch):
+        _at(monkeypatch, "2027-01-08T06:00:00")
+        # The next date already names February; the period start is still December's.
+        w = _World(tmp_path, monkeypatch, {"done@x.com": _linked(last="2026-12-07T17:40:00Z",
+                                                                 nxt="2027-02-06T17:40:00Z")},
+                   grants=(GRANT, GRANT_2))
+        w.run()
+        _at(monkeypatch, "2027-01-08T08:00:00")
+        w.states["done@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.run()
+        w.run()
+        assert w.created == []
+        # February's credit is a renewal as usual.
+        _at(monkeypatch, "2027-02-06T18:00:00")
+        february = cs.CreditGrant(name="API credit (Ultra)", remaining_usd=200.0, granted_usd=200.0,
+                                  expires_at="2027-03-06T17:40:00Z", granted_at="2027-02-06T17:41:00Z", kind="promo")
+        w.states["done@x.com"] = _linked(last="2027-02-06T17:40:00Z", nxt="2027-03-06T17:40:00Z")
+        w.grants = (GRANT_2, february)
+        w.run()
+        assert w.created == [("done@x.com", API_ORG, "orf-done-20270206")]
+
+    def test_the_month_after_a_grant_dated_mid_period_is_not_skipped(self, tmp_path, monkeypatch):
+        # Linked by hand with no grant yet; its first grant is dated the 30th, in a period begun the 6th.
+        _at(monkeypatch, "2026-11-21T12:00:00")
+        w = _World(tmp_path, monkeypatch, {"done@x.com": {**LINKED, "next_grant_at": None}}, grants=())
+        w.run()
+        late = cs.CreditGrant(name="API credit (Ultra)", remaining_usd=200.0, granted_usd=200.0,
+                              expires_at="2026-12-06T17:40:00Z", granted_at="2026-11-30T09:00:00Z", kind="promo")
+        _at(monkeypatch, "2026-11-30T10:00:00")
+        w.states["done@x.com"] = _linked(last="2026-11-06T17:40:00Z", nxt="2026-12-08T04:20:00Z")
+        w.grants = (late,)
+        w.run()
+        w.run()
+        assert w.created == [("done@x.com", API_ORG, "orf-done-20261106")]
+        december = cs.CreditGrant(name="API credit (Ultra)", remaining_usd=200.0, granted_usd=200.0,
+                                  expires_at="2027-01-06T17:40:00Z", granted_at="2026-12-08T04:21:00Z", kind="promo")
+        _at(monkeypatch, "2026-12-08T05:00:00")
+        w.states["done@x.com"] = _linked(last="2026-12-06T17:40:00Z", nxt="2027-01-08T04:20:00Z")
+        w.grants, w.next_key = (late, december), FAKE_KEY_2
+        w.run()
+        w.run()
+        assert w.created[-1] == ("done@x.com", API_ORG, "orf-done-20261206") and len(w.created) == 2
 
     def test_a_first_key_made_for_the_grant_of_the_awaited_date_is_not_renewed_by_that_date(
             self, tmp_path, monkeypatch):
