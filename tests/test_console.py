@@ -321,6 +321,7 @@ class TestLinkCredit:
         seen: list = []
         _serve(monkeypatch, {
             "include_candidates=true": (200, ELIGIBLE),
+            "include_candidates=false": (200, LINKED),  # the read that confirms the link
             f"/api/quirky-lollipop/link?organization_uuid={CHAT_ORG}": (200, {"state": LINKED}),
         }, seen)
         cs._link_credit(_sw(tmp_path), SimpleNamespace(account="7", org=API_ORG, yes=True))
