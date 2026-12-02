@@ -707,10 +707,14 @@ class TestReviewFindings:
         assert w.created == [("cool@x.com", API_ORG, "orf-cool")] and len(w.pushed) == 1
         assert w.claims()["cool@x.com"]["consoleOrgId"] == API_ORG
 
-    def test_an_intended_link_that_ended_on_another_org_is_not_ours(self, tmp_path, monkeypatch):
+    def test_a_credit_linked_to_another_org_than_intended_is_a_failure(self, tmp_path, monkeypatch, capsys):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": LINKED})
         cs._claims_save(tmp_path, {"cool@x.com": {"number": "1", "intendedOrgId": "some-other-org"}})
-        w.run()
+        with pytest.raises(SystemExit):
+            w.run()
+        err = capsys.readouterr().err
+        assert f"FAILED: the credit is linked to Own Org ({API_ORG}), not the org" in err
+        assert "some-other-org" in err
         assert (w.created, w.pushed) == ([], [])
 
     def test_one_accounts_surprise_does_not_cost_the_others_their_claim(self, tmp_path, monkeypatch, capsys):
@@ -845,3 +849,132 @@ class TestReviewFindings:
     def test_the_dialog_script_looks_for_the_terms_line_and_reads_the_picker(self):
         assert 'a[href*="api-credits-for-subscribers"]' in cs._DIALOG_JS
         assert "ours:" in cs._DIALOG_JS and "picked:" in cs._DIALOG_JS
+
+
+class TestSecondReview:
+    """Each pins one finding of the second independent review (2026-12-02)."""
+
+    @pytest.mark.parametrize("label", ["Link organization", "link", "  Link org  ", "LINK"])
+    def test_the_sections_button_is_pressed_only_when_it_says_link(self, label):
+        section = {"buttons": [{"text": label, "spot": [1.0, 2.0]}]}
+        assert cs.link_button(section)["spot"] == [1.0, 2.0]
+
+    @pytest.mark.parametrize("label", ["Buy credits", "Upgrade", "Add payment method", "Unlink", "", None,
+                                       "Get linked"])
+    def test_any_other_only_button_is_never_pressed(self, label):
+        assert cs.link_button({"buttons": [{"text": label, "spot": [1.0, 2.0]}]}) is None
+
+    def test_two_buttons_or_none_are_never_pressed(self):
+        link = {"text": "Link organization", "spot": [1.0, 2.0]}
+        assert cs.link_button({"buttons": [link, {"text": "Buy credits", "spot": [3.0, 4.0]}]}) is None
+        assert cs.link_button({"buttons": []}) is None and cs.link_button(None) is None
+
+    def test_the_click_target_script_checks_the_label_too(self):
+        assert "/^link/i.test" in cs._SECTION_BUTTON_EL
+
+    URL = f"https://claude.ai/api/quirky-lollipop/link?organization_uuid={CHAT_ORG}"
+    BODY = json.dumps({"console_org_id": API_ORG, "terms_version": "t", "client_attestation": "tok"})
+
+    def test_the_asked_link_is_the_only_write_that_passes(self):
+        assert cs.link_hold("POST", self.URL, self.BODY, CHAT_ORG, API_ORG) == (True, None)
+
+    @pytest.mark.parametrize("url", [
+        f"https://claude.ai/api/quirky-lollipop/link/?organization_uuid={CHAT_ORG}",
+        f"https://claude.ai/api/quirky-lollipop/v2/link-org?organization_uuid={CHAT_ORG}",
+        f"https://claude.ai/api/quirky-lollipop/link-state?organization_uuid={CHAT_ORG}",
+    ])
+    @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+    def test_any_other_write_to_the_credit_link_api_is_stopped(self, url, method):
+        is_link, why = cs.link_hold(method, url, self.BODY, CHAT_ORG, API_ORG)
+        assert not is_link and "does not know" in why
+
+    def test_the_link_with_another_org_is_stopped(self):
+        body = json.dumps({"console_org_id": "preselected-other"})
+        is_link, why = cs.link_hold("POST", self.URL, body, CHAT_ORG, API_ORG)
+        assert is_link and "another organization" in why
+
+    def test_reads_pass(self):
+        url = self.URL.replace("/link?", "/link-state?")
+        assert cs.link_hold("GET", url, None, CHAT_ORG, API_ORG) == (False, None)
+        assert cs.link_hold("GET", url, None, CHAT_ORG, None) == (False, None)
+
+    def test_while_only_reading_the_page_no_write_passes(self):
+        is_link, why = cs.link_hold("POST", self.URL, self.BODY, CHAT_ORG, None)
+        assert not is_link and "only reading" in why
+
+    def test_the_picker_must_show_the_asked_org(self):
+        assert cs.picker_shows({"picked": "Own Org"}, "Own Org")
+        assert cs.picker_shows({"picked": "Own Org\nPrimary owner \u00b7 1 member"}, "Own Org")
+        assert not cs.picker_shows({"picked": "Other Org"}, "Own Org")
+        assert not cs.picker_shows({"picked": None}, "Own Org")
+        assert not cs.picker_shows({"picked": "Own Org"}, None)
+        assert not cs.picker_shows({"picked": "anything"}, "")
+
+    def test_an_org_without_a_name_is_refused_before_any_browser_work(self, tmp_path, monkeypatch):
+        from claude_swap import endpoints
+
+        class Stop(Exception):
+            pass
+
+        started: list = []
+
+        class Tab:
+            def add_handler(self, *a):
+                pass
+
+            async def get(self, url):
+                return None
+
+            async def send(self, *a, **k):
+                return None
+
+            async def evaluate(self, js, **k):
+                started.append(js)
+                return json.dumps({"text": "API credits", "links": [],
+                                   "buttons": [{"text": "Link organization", "spot": [1.0, 2.0]}]})
+
+        class Browser:
+            async def get(self, url):
+                return Tab()
+
+        async def opened(root, email, key, chrome):
+            return SimpleNamespace(_browser=Browser())
+
+        async def stop(browser):
+            return None
+
+        pytest.importorskip("nodriver")
+        monkeypatch.setattr(bs, "_nd_open_signed_in", opened)
+        monkeypatch.setattr(bs, "_nd_stop", stop)
+        monkeypatch.setattr(cs, "_nd_press", lambda *a, **k: pytest.fail("nothing may be pressed"))
+        assert endpoints.claude_ai_base()
+        with pytest.raises(cs.ConsoleError, match="no name to pick it by"):
+            cs.link_in_browser(tmp_path, "a@x.com", "web-sk", CHAT_ORG, API_ORG, None)
+
+    def _direct(self, tmp_path, monkeypatch, answer, states):
+        seen: list = []
+        it = iter(states)
+        _serve(monkeypatch, {
+            "include_candidates=true": (200, ELIGIBLE),
+            "include_candidates=false": lambda: (200, next(it)),
+            "/api/quirky-lollipop/link?": answer,
+        }, seen)
+        monkeypatch.setattr(cs, "link_in_browser", lambda *a, **k: pytest.fail("no browser for this refusal"))
+        return seen
+
+    def test_a_direct_post_error_that_still_linked_counts_as_linked(self, tmp_path, monkeypatch, capsys):
+        self._direct(tmp_path, monkeypatch, (500, "{}"), [LINKED])
+        cs._link_credit(_sw(tmp_path), SimpleNamespace(account="7", org=API_ORG, yes=True))
+        assert "linked: linked to Own Org" in capsys.readouterr().out
+
+    def test_a_direct_post_error_re_reads_the_state_before_saying_refused(self, tmp_path, monkeypatch):
+        seen = self._direct(tmp_path, monkeypatch, (500, "{}"), [ELIGIBLE])
+        with pytest.raises(cs.ConsoleError, match="refused the link"):
+            cs._link_credit(_sw(tmp_path), SimpleNamespace(account="7", org=API_ORG, yes=True))
+        assert len([s for s in seen if "include_candidates=false" in s["url"]]) == 1
+
+    def test_a_direct_post_error_that_linked_another_org_says_so(self, tmp_path, monkeypatch):
+        other = dict(LINKED, link={"console_org": {"id": "other", "name": "Other"}, "linked_at": "x"})
+        self._direct(tmp_path, monkeypatch, (500, "{}"), [other])
+        with pytest.raises(cs.ConsoleError, match="linked to Other"):
+            cs._link_credit(_sw(tmp_path), SimpleNamespace(account="7", org=API_ORG, yes=True))

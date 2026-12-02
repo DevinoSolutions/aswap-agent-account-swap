@@ -735,6 +735,47 @@ def _is_link_request(url: str) -> bool:
     return url.split("?")[0].endswith("/api/quirky-lollipop/link")
 
 
+def link_hold(method: str, url: str, body: str | None, chat_org: str,
+              console_org_id: str | None) -> tuple[bool, str | None]:
+    """What to do with a request the Billing page sends to the credit-link API.
+
+    ``(is the link itself, why it must be stopped or None)``. Reads pass.
+    Every write is stopped unless it is exactly the link that was asked
+    (``link_guard``): a moved or renamed endpoint, a trailing slash, or any
+    other write would otherwise leave with whatever org the dialog showed.
+    While only reading the page (``console_org_id`` ``None``) no write passes.
+    """
+    if method.upper() in ("GET", "HEAD", "OPTIONS"):
+        return False, None
+    if console_org_id is None:
+        return False, "a write to the credit link while only reading the page"
+    if not _is_link_request(url):
+        return False, "through a request aswap does not know"
+    return True, link_guard(method, url, body, chat_org, console_org_id)
+
+
+def link_button(section: object) -> dict | None:
+    """The API credits section's Link button, or ``None`` when it has no such single button.
+
+    The section's one button is pressed only when its label starts with
+    "Link": if claude.ai ever puts another button there (buy credits,
+    upgrade), nothing is pressed.
+    """
+    buttons = section.get("buttons") if isinstance(section, dict) else None
+    if not isinstance(buttons, list) or len(buttons) != 1 or not isinstance(buttons[0], dict):
+        return None
+    label = buttons[0].get("text")
+    if not isinstance(label, str) or not re.match(r"link", label.strip(), re.IGNORECASE):
+        return None
+    return buttons[0]
+
+
+def picker_shows(dialog: object, org_name: str | None) -> bool:
+    """Whether the Link dialog's organization picker shows the asked org."""
+    picked = dialog.get("picked") if isinstance(dialog, dict) else None
+    return bool(org_name) and isinstance(picked, str) and org_name in picked
+
+
 # Settings > Billing, as claude.ai rendered it on 2026-12-02 (read from the
 # page and its own code): a ``section`` titled "API credits". Linked, it has
 # no button (org name, "Linked" badge, monthly credit, next credit). Eligible
@@ -784,7 +825,7 @@ _DIALOG_JS = (
 _SECTION_BUTTON_EL = (
     "(() => {" + _SECTION_FIND_JS +
     " if (!sec) return null; const b = [...sec.querySelectorAll('button')].filter(b => !b.disabled);"
-    " return b.length === 1 ? b[0] : null; })()"
+    " return b.length === 1 && /^link/i.test((b[0].innerText || '').trim()) ? b[0] : null; })()"
 )
 _DIALOG_EL = (
     "(() => {" + _SECTION_FIND_JS +
@@ -907,18 +948,18 @@ async def _nd_billing_page(root: Path, email: str, session_key: str, chat_org: s
             # exactly the one asked. Response stage: the answer is kept before it can be dropped.
             stopped = False
             try:
-                if not _is_link_request(ev.request.url):
-                    return
+                is_link, why = link_hold(ev.request.method, ev.request.url, _posted_body(ev.request),
+                                         chat_org, console_org_id)
                 if ev.response_status_code is None and ev.response_error_reason is None:
-                    why = "a link while only reading the page" if console_org_id is None else link_guard(
-                        ev.request.method, ev.request.url, _posted_body(ev.request), chat_org, console_org_id)
                     if why:
                         post["blocked"] = why
                         stopped = True
                         await tab.send(cdp.fetch.fail_request(
                             request_id=ev.request_id, error_reason=cdp.network.ErrorReason.ABORTED))
-                        return
-                    post["sent"] = True
+                    elif is_link:
+                        post["sent"] = True
+                    return
+                if not is_link or why:
                     return
                 entry = {"status": ev.response_status_code or 0}
                 try:
@@ -941,9 +982,9 @@ async def _nd_billing_page(root: Path, email: str, session_key: str, chat_org: s
             await tab.send(cdp.page.set_web_lifecycle_state(state="active"))
         # Enabled after the page load, which Fetch does not survive across a navigation.
         await tab.send(cdp.fetch.enable(patterns=[
-            # Wider than the link's own URL (it also pauses link-state reads, which are let
-            # through): the handler decides, so a changed query cannot slip past the hold.
-            cdp.fetch.RequestPattern(url_pattern="*/api/quirky-lollipop/link*", request_stage=stage)
+            # The whole credit-link API, not just the link's own URL: the handler lets reads
+            # through and stops every write but the exact link asked (``link_hold``).
+            cdp.fetch.RequestPattern(url_pattern="*quirky-lollipop*", request_stage=stage)
             for stage in (cdp.fetch.RequestStage.REQUEST, cdp.fetch.RequestStage.RESPONSE)
         ]))
         deadline = time.monotonic() + 60
@@ -957,9 +998,11 @@ async def _nd_billing_page(root: Path, email: str, session_key: str, chat_org: s
         section = section if isinstance(section, dict) else {}
         if console_org_id is None:
             return {"section": section}
-        if len(section.get("buttons") or []) != 1:
+        if not org_name:
+            raise ConsoleError("the org to link has no name to pick it by in the Link dialog: nothing was pressed")
+        if link_button(section) is None:
             raise ConsoleError(
-                "claude.ai's Billing page offers no single Link button in API credits "
+                "claude.ai's Billing page offers no single Link button in API credits: nothing was pressed "
                 f"({' / '.join((section.get('text') or '').split(chr(10)))[:200]})"
             )
         before = await _nd_json(tab, _DIALOG_JS)
@@ -967,7 +1010,7 @@ async def _nd_billing_page(root: Path, email: str, session_key: str, chat_org: s
             raise ConsoleError("claude.ai's Billing page has another dialog open: nothing was pressed")
         _, spot = await _nd_still(
             tab, _SECTION_JS,
-            lambda s: s["buttons"][0]["spot"] if isinstance(s, dict) and len(s.get("buttons") or []) == 1 else None,
+            lambda s: (link_button(s) or {}).get("spot"),
             "claude.ai's Billing page showed no Link button to press", 20,
         )
         await _nd_press_on(tab, spot, _SECTION_BUTTON_EL, "the API credits Link button")
@@ -977,7 +1020,9 @@ async def _nd_billing_page(root: Path, email: str, session_key: str, chat_org: s
             return d.get("submit") if isinstance(d, dict) and d.get("ours") else None
 
         dialog, _ = await _nd_still(tab, _DIALOG_JS, ready, "the Link dialog offered no organization to link", 45)
-        if org_name and dialog.get("combo") and dialog.get("picked") != org_name:
+        if not dialog.get("combo"):
+            raise ConsoleError("the Link dialog showed no organization picker to check: nothing was linked")
+        if not picker_shows(dialog, org_name):
             # Several linkable orgs: none is preselected. Pick ours by name; the held
             # request is still checked against its id before it leaves.
             await _nd_press_on(tab, dialog["combo"], _DIALOG_EL % json.dumps("[role=combobox]"),
@@ -988,7 +1033,9 @@ async def _nd_billing_page(root: Path, email: str, session_key: str, chat_org: s
             )
             await _nd_press_on(tab, option, _OPTION_EL % json.dumps(org_name), f"the picker's {org_name}")
         await asyncio.sleep(1.0)  # the dialog arms its submit button a moment after opening
-        _, submit = await _nd_still(tab, _DIALOG_JS, ready, "the Link dialog lost its Link button", 15)
+        dialog, submit = await _nd_still(tab, _DIALOG_JS, ready, "the Link dialog lost its Link button", 15)
+        if not picker_shows(dialog, org_name):
+            raise ConsoleError(f"the Link dialog's picker does not show {org_name}: nothing was linked")
         await _nd_press_on(tab, submit, _DIALOG_EL % json.dumps("button[type=submit]"),
                            "the Link dialog's Link button")
         deadline = time.monotonic() + timeout_s
@@ -1627,14 +1674,17 @@ def send_link(sw, num: str, email: str, org: str, key: str, state: CreditLink, p
         raise ConsoleError("claude.ai has no credit link to send (404)") from None
     except bs.BillingSessionError as e:
         if not needs_browser_check(e):
-            raise LinkRefused(f"claude.ai refused the link ({e})") from None
-        out(dimmed("     claude.ai wants its browser check: linking through Settings > Billing "
-                   "in aswap's browser"))
-        try:
-            link_in_browser(sw.backup_dir, email, key, org, pick["id"], pick.get("name"), chrome=chrome)
-        except Exception as page_error:  # noqa: BLE001 - a browser error after the click is not "not linked"
-            # The page's request may still have been sent: claude.ai's state decides.
-            failure = page_error
+            # Not proof that nothing was linked (the request is retried once on a lost
+            # answer, and the first try may have landed): claude.ai's state decides.
+            failure = LinkRefused(f"claude.ai refused the link ({e})")
+        else:
+            out(dimmed("     claude.ai wants its browser check: linking through Settings > Billing "
+                       "in aswap's browser"))
+            try:
+                link_in_browser(sw.backup_dir, email, key, org, pick["id"], pick.get("name"), chrome=chrome)
+            except Exception as page_error:  # noqa: BLE001 - a browser error after the click is not "not linked"
+                # The page's request may still have been sent: claude.ai's state decides.
+                failure = page_error
     after = _confirm_linked(key, org, 1 if isinstance(failure, LinkRefused) else _CONFIRM_TRIES)
     if after is not None and after.status == "linked":
         if after.console_org_id != pick["id"]:
@@ -2032,6 +2082,12 @@ def _claim_one(sw, num: str, email: str, org: str, args, claims: dict, ctx: dict
         # Ours: linked by a run here, even one that stopped before it could note the result.
         ours = claim is not None and state.console_org_id in (claim.get("consoleOrgId"),
                                                               claim.get("intendedOrgId"))
+        if claim is not None and not ours:
+            raise ConsoleError(
+                f"the credit is linked to {state.console_org_name} ({state.console_org_id}), not the org "
+                f"this run meant to link ({claim.get('consoleOrgId') or claim.get('intendedOrgId')}): "
+                "a link is permanent, check it by hand"
+            )
         if ours and not claim.get("consoleOrgId") and args.yes:
             claim.update(consoleOrgId=state.console_org_id, consoleOrgName=state.console_org_name,
                          linkedAt=state.linked_at, monthlyCreditUsd=state.monthly_credit_usd)
