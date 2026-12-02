@@ -217,31 +217,104 @@ def live_resets_used(anchor_row: dict | None, now: float | None = None) -> list[
     return out
 
 
+def _used_when(r: dict) -> str | None:
+    """``Nov 26 16:05 (aswap reset)`` when the spend's time is known (made by
+    aswap, or detected from the usage fall), else ``by Nov 26`` (the day
+    aswap first saw it), else None."""
+    exact = _parse_iso(r["usedAt"]) if isinstance(r.get("usedAt"), str) else None
+    seen = _parse_iso(r["seenAt"]) if isinstance(r.get("seenAt"), str) else None
+    if exact is not None:
+        local = exact.astimezone()
+        when = f"{local.strftime('%b')} {local.day} {local.strftime('%H:%M')}"
+        return f"{when} ({r['via']})" if r.get("via") else when
+    if seen is not None:
+        local = seen.astimezone()
+        return f"by {local.strftime('%b')} {local.day}"
+    return None
+
+
+def _kind_label(name: object) -> str:
+    return "7d" if name == "Weekly" else (name or "Reset")
+
+
 def resets_used_text(anchor_row: dict | None, now: float | None = None) -> str | None:
     """``7d used Nov 26 16:05 (aswap reset) · Fable ×2 used by Nov 26``.
 
-    "used by" when aswap only saw the spend (made on the claude.ai page, or
-    before aswap tracked it); the exact time when aswap spent it.
+    "used by" when aswap only saw the spend (before it tracked spends); the
+    exact time when aswap spent it or caught the usage fall that came with it
+    (``(detected)``, a spend made on the claude.ai page).
     """
     parts = []
     for r in live_resets_used(anchor_row, now):
-        label = "7d" if r.get("name") == "Weekly" else (r.get("name") or "Reset")
+        label = _kind_label(r.get("name"))
         if (r.get("used") or 1) > 1:
             label += f" ×{r['used']}"
-        exact = _parse_iso(r["usedAt"]) if isinstance(r.get("usedAt"), str) else None
-        seen = _parse_iso(r["seenAt"]) if isinstance(r.get("seenAt"), str) else None
-        if exact is not None:
-            local = exact.astimezone()
-            part = f"{label} used {local.strftime('%b')} {local.day} {local.strftime('%H:%M')}"
-            if r.get("via"):
-                part += f" ({r['via']})"
-        elif seen is not None:
-            local = seen.astimezone()
-            part = f"{label} used by {local.strftime('%b')} {local.day}"
-        else:
-            part = f"{label} used"
-        parts.append(part)
+        when = _used_when(r)
+        parts.append(f"{label} used {when}" if when else f"{label} used")
     return " · ".join(parts) or None
+
+
+def resets_overview(view: dict | None, anchor_row: dict | None, record: dict | None = None, now: float | None = None) -> dict:
+    """What one account's limit resets look like, lapsed or not.
+
+    ``kinds``: ``{label: (left, earliest expiry ISO or None)}`` with "7d" and
+    "Fable" always present once the counts are known; ``state``: ``listed``
+    (claude.ai listed them), ``held`` (last paid reading of a lapsed plan,
+    ``seenAt``) or ``unknown`` (never read while paid). ``used``:
+    ``{label: [spend text, ...]}`` from the remembered spends.
+    """
+    state, seen, rows = "unknown", None, []
+    if view and view.get("limitResets"):
+        state, rows = "listed", view["limitResets"]
+    elif view is None or has_no_plan(view):
+        rows, seen = held_resets(anchor_row, now)
+        if isinstance((anchor_row or {}).get("resetsHeld"), dict):
+            state = "held"
+    elif view and isinstance(record, dict) and record.get("limitResetsAt"):
+        state = "listed"  # read while paid, nothing listed: none left
+    kinds: dict[str, tuple[int, str | None]] = {}
+    if state != "unknown":
+        kinds = {"7d": (0, None), "Fable": (0, None)}
+        kinds.update({label: (count, expires) for label, count, expires, _ in limit_reset_kinds({"limitResets": rows})})
+    used: dict[str, list[str]] = {}
+    for r in live_resets_used(anchor_row, now):
+        label = _kind_label(r.get("name"))
+        text = ("" if (r.get("used") or 1) <= 1 else f"×{r['used']} ") + (_used_when(r) or "")
+        used.setdefault(label, []).append(text.strip() or "used")
+    return {"state": state, "seenAt": seen, "kinds": kinds, "used": used}
+
+
+def resets_overview_lines(ov: dict, now: float | None = None) -> list[str]:
+    """``7d:    ×1 until Dec 10 17:00`` / ``Fable: none left · used Nov 30 19:30
+    (detected)`` — one line per kind, 7d first, aligned."""
+    this_year = datetime.fromtimestamp(time.time() if now is None else now).astimezone().year
+    labels = sorted({*ov["kinds"], *ov["used"]}, key=lambda k: (k != "7d", k != "Fable", k.lower()))
+    if not labels:
+        labels = ["7d", "Fable"]
+    width = max(len(label) for label in labels) + 1
+    lines = []
+    for label in labels:
+        if ov["state"] == "unknown":
+            left = "unknown (never read while paid)"
+        else:
+            count, expires = ov["kinds"].get(label, (0, None))
+            if count <= 0:
+                left = "none left"
+            else:
+                left = f"×{count}"
+                ends = _parse_iso(expires) if expires else None
+                if ends is not None:
+                    local = ends.astimezone()
+                    year = f" {local.year}" if local.year != this_year else ""
+                    left += f" until {local.strftime('%b')} {local.day}{year} {local.strftime('%H:%M')}"
+                if ov["state"] == "held" and ov.get("seenAt"):
+                    when = _parse_iso(ov["seenAt"])
+                    if when is not None:
+                        left += f" (held: last seen {when.astimezone().strftime('%b')} {when.astimezone().day} while paid)"
+        if ov["used"].get(label):
+            left += " · used " + ", ".join(ov["used"][label])
+        lines.append(f"{label + ':':<{width}} {left}")
+    return lines
 
 
 def limit_resets_text(view: dict | None, now: float | None = None) -> str | None:

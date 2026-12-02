@@ -48,6 +48,14 @@ _SAME_WINDOW_S = 3600
 # Bound the write rate: an unchanged anchor refreshes lastSeen at most this often.
 _LAST_SEEN_REFRESH_S = 6 * 3600
 _WEEK_MIN = 7 * 24 * 60
+# A weekly % that falls this far inside one window is a limit reset or a plan
+# change (same size as ``usage_store.RESET_DROP_MIN_PCT``: below it is rounding).
+RESET_FALL_MIN_PCT = 3.0
+# A spend aswap first sees this soon after a detected fall is that fall's reset.
+DROP_MATCH_S = 6 * 3600
+# An exact time (``aswap reset``) and the fall it caused agree to this.
+_DROP_EXACT_S = 600
+_DROPS_CAP = 8
 DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
@@ -294,6 +302,28 @@ def off_schedule(row: dict | None, tier: object, resets_at: object) -> bool:
     if not block or not _valid_anchor(block.get("anchor")):
         return False
     return minute_distance(block["anchor"], anchor) > MOVE_TOLERANCE_MIN
+
+
+def fell_in_window(row: dict | None, tier: object, resets_at: object, pct: object) -> bool:
+    """The reading is lower than the % stored for ``tier`` in the same window.
+
+    Only a limit reset or a plan change makes a window's % fall (usage only
+    rises), so the caller must confirm the tier before filing such a reading:
+    filed under the old tier it would overwrite that tier's own count.
+    """
+    if not row or isinstance(pct, bool) or not isinstance(pct, (int, float)):
+        return False
+    name = normalize_tier(tier)
+    tiers = row.get("tiers") or {}
+    if name == UNKNOWN_TIER and row.get("tier") in tiers:
+        name = row["tier"]
+    usage = (tiers.get(name) or {}).get("usage")
+    if not isinstance(usage, dict) or not isinstance(usage.get("pct"), (int, float)):
+        return False
+    was_end, end = _parse(usage.get("resetsAt")), _parse(resets_at)
+    if was_end is None or end is None or abs((was_end - end).total_seconds()) > _SAME_WINDOW_S:
+        return False
+    return float(usage["pct"]) - float(pct) >= RESET_FALL_MIN_PCT
 
 
 class WeeklyAnchorStore:
@@ -572,6 +602,7 @@ class WeeklyAnchorStore:
                 row = rows[key] = _new_row(identity)
             known = {r["id"]: r for r in row.get("resetsUsed") or [] if isinstance(r, dict) and r.get("id")}
             changed = False
+            drops = [d for d in row.get("resetDrops") or [] if isinstance(d, dict)]
             for u in used:
                 mine = known.get(u["id"])
                 count = u.get("used") or 1
@@ -587,13 +618,48 @@ class WeeklyAnchorStore:
                     entry.pop("via", None)
                 if used_at:
                     entry["usedAt"] = used_at
+                    _claim_drop(drops, u["id"], _parse(used_at), exact=True)
+                elif more and (drop := _claim_drop(drops, u["id"], _parse(now_iso), exact=False)):
+                    # Spent on claude.ai, not through aswap: the usage fall seen
+                    # when it happened is the best time there is.
+                    entry["usedAt"], entry["via"] = drop["at"], "detected"
                 if via:
                     entry["via"] = via
                 known[u["id"]] = entry
                 changed = True
             if changed:
+                row["resetDrops"] = drops
                 row["resetsUsed"] = sorted(known.values(), key=lambda r: r.get("usedAt") or r.get("seenAt") or "")
                 self._save(rows)
+
+    def note_reset_drop(self, identity: Identity, at: str) -> None:
+        """Remember that the weekly % fell inside its window on the same plan
+        at ``at``: a limit reset was spent then. The billing read that lists
+        the spend may come before or after, so either order dates it."""
+        when = _parse(at)
+        if when is None:
+            return
+        key = identity_key(identity)
+        with self._lock():
+            rows = self.rows()
+            row = rows.get(key)
+            if row is None:
+                row = rows[key] = _new_row(identity)
+            drops = [d for d in row.get("resetDrops") or [] if isinstance(d, dict)]
+            if any(d.get("at") == at for d in drops):
+                return
+            drop = {"at": at}
+            for r in row.get("resetsUsed") or []:
+                if not isinstance(r, dict) or r.get("usedAt"):
+                    continue
+                seen = _parse(r.get("seenAt"))
+                if seen is not None and 0 <= (seen - when).total_seconds() <= DROP_MATCH_S:
+                    r["usedAt"], r["via"] = at, "detected"
+                    drop["claimedBy"] = r.get("id")
+                    break
+            drops.append(drop)
+            row["resetDrops"] = sorted(drops, key=lambda d: d["at"])[-_DROPS_CAP:]
+            self._save(rows)
 
     def mark_removed(self, identity: Identity, slot: int) -> None:
         if self.get(identity) is None:
@@ -631,6 +697,27 @@ class WeeklyAnchorStore:
             if changed:
                 self._save(rows)
         return changed
+
+
+def _claim_drop(drops: list[dict], grant_id: str, when: datetime | None, *, exact: bool) -> dict | None:
+    """Pair a spend with the unclaimed fall nearest to it (``exact``: the spend
+    has its own time, so the fall must agree with it; else it is the latest
+    fall in the ``DROP_MATCH_S`` before ``when``). Marks and returns it."""
+    if when is None:
+        return None
+    best = None
+    for d in drops:
+        at = _parse(d.get("at"))
+        if at is None or d.get("claimedBy"):
+            continue
+        gap = (when - at).total_seconds()
+        if exact and abs(gap) <= _DROP_EXACT_S or not exact and 0 <= gap <= DROP_MATCH_S:
+            if best is None or abs(gap) < best[0]:
+                best = (abs(gap), d)
+    if best is None:
+        return None
+    best[1]["claimedBy"] = grant_id
+    return best[1]
 
 
 def _clean_tiers(row: dict) -> dict:
@@ -706,6 +793,12 @@ def _merge_row(mine: dict, theirs: dict) -> dict:
                 used[r["id"]] = r
     if used:
         merged["resetsUsed"] = sorted(used.values(), key=lambda r: r.get("usedAt") or r.get("seenAt") or "")
+    drops: dict[str, dict] = {}
+    for d in [*(mine.get("resetDrops") or []), *(theirs.get("resetDrops") or [])]:
+        if isinstance(d, dict) and d.get("at"):
+            drops[d["at"]] = {**drops.get(d["at"], {}), **d}
+    if drops:
+        merged["resetDrops"] = sorted(drops.values(), key=lambda d: d["at"])[-_DROPS_CAP:]
     tiers = dict(mine.get("tiers") or {})
     for name, block in (theirs.get("tiers") or {}).items():
         tiers[name] = _merge_tier(tiers.get(name), block)

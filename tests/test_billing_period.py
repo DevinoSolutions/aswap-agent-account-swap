@@ -302,6 +302,67 @@ class TestTierChangeDetection:
         assert sw._anchors.get(self.IDENT)["tiers"]["max_5x"]["moved"] is True
 
 
+class TestFallInsideAWindow:
+    """2026-12-01: a 5x -> 20x upgrade reads like a reset (same window, the %
+    collapses) one poll before the profile shows the new tier. Filed under the
+    old tier it overwrote that tier's own count (94% -> 1%)."""
+
+    IDENT = ("up@example.com", "")
+    WEEK = "2026-12-04T00:00:00+00:00"
+
+    def _setup(self, temp_home, tier="default_claude_max_5x"):
+        from tests.test_autoswitch import EngineHarness
+
+        h = EngineHarness(temp_home)
+        h.seed(7, self.IDENT[0])
+        sw = h.switcher
+        sw._billing._save({"7": {
+            "email": self.IDENT[0], "organizationUuid": "", "subscriptionStatus": "active",
+            "rateLimitTier": tier, "fetchedAt": 1.0, "nextCheckAt": 9e12,
+        }})
+        sw._observe_usage("7", self.IDENT, {"seven_day": {"pct": 94.0, "resets_at": self.WEEK}})
+        return sw
+
+    def _reread(self, sw, tier):
+        rows = sw._billing._load()
+        rows["7"].update(rateLimitTier=tier, fetchedAt=9e12)
+        sw._billing._save(rows)
+
+    def test_the_fall_is_held_until_the_profile_is_read(self, temp_home):
+        sw = self._setup(temp_home)
+        sw._observe_usage("7", self.IDENT, {"seven_day": {"pct": 1.0, "resets_at": self.WEEK}})
+        row = sw._anchors.get(self.IDENT)
+        assert row["tiers"]["max_5x"]["usage"]["pct"] == 94.0  # not overwritten
+        assert sw._billing._load()["7"]["nextCheckAt"] == 0  # profile re-read asked for
+
+    def test_after_an_upgrade_the_reading_goes_to_the_new_tier(self, temp_home):
+        sw = self._setup(temp_home)
+        sw._observe_usage("7", self.IDENT, {"seven_day": {"pct": 1.0, "resets_at": self.WEEK}})
+        self._reread(sw, "default_claude_max_20x")
+        sw._observe_usage("7", self.IDENT, {"seven_day": {"pct": 1.0, "resets_at": self.WEEK}})
+        row = sw._anchors.get(self.IDENT)
+        assert row["tiers"]["max_5x"]["usage"]["pct"] == 94.0
+        assert row["tiers"]["max_20x"]["usage"]["pct"] == 1.0
+        assert row["tier"] == "max_20x"
+        assert not row.get("resetDrops")  # a plan change is not a reset
+
+    def test_same_plan_after_confirmation_is_a_reset_with_its_time(self, temp_home):
+        sw = self._setup(temp_home)
+        sw._observe_usage("7", self.IDENT, {"seven_day": {"pct": 1.0, "resets_at": self.WEEK}})
+        self._reread(sw, "default_claude_max_5x")
+        sw._observe_usage("7", self.IDENT, {"seven_day": {"pct": 1.0, "resets_at": self.WEEK}})
+        row = sw._anchors.get(self.IDENT)
+        assert row["tiers"]["max_5x"]["usage"]["pct"] == 1.0
+        [drop] = row["resetDrops"]
+        assert drop["at"]
+
+    def test_rising_and_first_readings_are_not_held(self, temp_home):
+        sw = self._setup(temp_home)
+        sw._observe_usage("7", self.IDENT, {"seven_day": {"pct": 96.0, "resets_at": self.WEEK}})
+        assert sw._anchors.get(self.IDENT)["tiers"]["max_5x"]["usage"]["pct"] == 96.0
+        assert sw._billing._load()["7"]["nextCheckAt"] == 9e12
+
+
 class TestTierCommand:
     def test_tier_prints_live_tiers_and_changes(self, temp_home, capsys):
         from unittest.mock import patch
@@ -536,3 +597,31 @@ class TestWritePrivate:
         if os.name == "nt":
             pytest.skip("POSIX permission bits")
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+class TestResetsForEveryAccount:
+    """``aswap reset`` with no account: 7d and Fable for every account at once."""
+
+    def test_lists_lapsed_and_never_read_accounts_with_when_a_spend_happened(self, temp_home, capsys):
+        from unittest.mock import patch
+
+        from claude_swap import billing_cli
+        from tests.test_autoswitch import EngineHarness
+
+        h = EngineHarness(temp_home)
+        h.seed(2, "ali@example.com")
+        h.seed(3, "never@example.com")
+        sw = h.switcher
+        ident = ("ali@example.com", "")
+        sw._anchors.observe(ident, "2026-12-02T05:00:00+00:00", 2, tier="default_claude_max_20x", pct=10.0)
+        sw._anchors.note_resets_held(ident, [
+            {"id": "f", "name": "Fable", "left": 1, "expiresAt": "2099-03-09T07:59:00+00:00"}])
+        sw._anchors.note_resets_used(
+            ident, [{"id": "w", "name": "Weekly", "used": 1, "total": 1, "expiresAt": "2099-12-10T22:00:00+00:00"}],
+            via="detected", used_at="2026-12-01T00:30:23+00:00")
+        with patch.object(billing_cli, "_switcher", return_value=sw):
+            billing_cli.reset_command([])
+        out = capsys.readouterr().out
+        assert "ali@example.com" in out and "never@example.com" in out
+        assert "(detected)" in out and "unknown (never read while paid)" in out
+        assert out.count("Fable:") == 2 and out.count("7d:") == 2
