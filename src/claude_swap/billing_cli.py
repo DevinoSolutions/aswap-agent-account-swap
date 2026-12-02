@@ -795,7 +795,9 @@ def _resets_all(sw, as_json: bool) -> None:
             [{"number": n, "email": e, "plan": p, **ov} for n, e, p, ov in rows], indent=2))
         return
     for num, email, plan, ov in rows:
-        print(f"  {num}: {email}  {muted(plan or '')}")
+        print(f"  {num}: {email}")
+        if plan:
+            print(muted(f"     {plan}"))
         for line in resets_overview_lines(ov):
             print(f"     {line}")
 
