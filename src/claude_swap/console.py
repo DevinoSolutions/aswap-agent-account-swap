@@ -1769,8 +1769,10 @@ def _link_credit(sw, args) -> None:
 # What it did is kept in ``console_claims.json`` (ids, names, the key's last 4
 # and hash: no secret), so a run that stopped halfway (credit not granted
 # yet, proxy route not live) is finished by a later one and nothing is done
-# twice. Only links made here are continued: a credit linked by hand is left
-# alone.
+# twice. A credit linked before this command existed is followed from its
+# next monthly grant on; its present key is left alone. Every month's new
+# credit gets its own key the same way, and each event a person should know
+# of (claimable tomorrow, claimed, failed) is sent once as a notice.
 
 CLAIMS_FILE = "console_claims.json"
 PROXY_BASE_ENV = "ASWAP_PROXY_BASE_URL"
@@ -1795,7 +1797,9 @@ def _claims_load(root: Path) -> dict:
 
 
 _CLAIM_LOCK = "console_claims.lock"
-_CLAIM_LOCK_STALE_S = 2 * 3600.0
+# Under the hour between two scheduled runs: the task kills a run at 55 minutes without
+# letting it remove its lock, and the next run must not be refused for that.
+_CLAIM_LOCK_STALE_S = 57 * 60.0
 
 
 @contextlib.contextmanager
@@ -1808,7 +1812,7 @@ def _claim_lock(root: Path):
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     except FileExistsError:
-        raise ConsoleError("another aswap console claim-due is running (or was killed under two hours "
+        raise ConsoleError("another aswap console claim-due is running (or was killed under an hour "
                            f"ago: {path})") from None
     try:
         os.write(fd, str(os.getpid()).encode())
@@ -1939,8 +1943,9 @@ def _safe_text(text: object, cap: int = 160) -> str:
     """Words from another service, safe to print and mail: plain characters, no key, capped."""
     if not isinstance(text, str):
         return ""
-    text = _KEY_LIKE.sub("[key]", text)
-    return re.sub(r"[^A-Za-z0-9 _.,:;()$%/@'+=#\[\]\\-]", "", text)[:cap].strip()
+    # Odd characters go first: taken out after the key check, they could join a key back together.
+    text = re.sub(r"[^A-Za-z0-9 _.,:;()$%/@'+=#\[\]\\-]", "", text)
+    return _KEY_LIKE.sub("[key]", text)[:cap].strip()
 
 
 def proxy_name(value: str) -> str:
@@ -2039,9 +2044,10 @@ def _grant_wait(claim: dict) -> str:
     """Said while the Console shows no credit yet; a failure once that has lasted three days."""
     since = _ts(claim.get("cycleStartedAt") or claim.get("linkedAt"))
     if since is not None and (_now() - since).total_seconds() > _GRANT_WAIT_H * 3600:
+        # The same words every hour: one notice, not one per run.
         raise ConsoleError(
-            f"no credit granted {int((_now() - since).total_seconds() // 3600)} h after "
-            f"{_utc(since.isoformat())}: check the org's Billing page in the Console"
+            f"no credit granted since {_utc(since.isoformat())} (over {_GRANT_WAIT_H:.0f} h): "
+            "check the org's Billing page in the Console"
         )
     return "credit not granted yet"
 
@@ -2177,19 +2183,27 @@ def _new_grant(claim: dict, state: CreditLink) -> datetime | None:
     claude.ai says it twice: the last grant's period start moves on, and
     the date of the next credit, once passed, is replaced by a later one.
     Either is enough; the second covers a ``link-state`` that is slow to
-    name the new grant. A period start that only catches up with a renewal
-    already under way (it lies before that renewal's date) is not another.
+    name the new grant. The two dates of one renewal lie hours apart, in
+    either order, so a date counts as another credit only when it is weeks
+    past the renewal already under way.
     """
     if "lastGrantAt" not in claim or not _cycle_done(claim, False):
         return None
     new, old = _ts(state.last_grant_at), _ts(claim.get("lastGrantAt"))
     current = _ts(claim.get("cycleDueAt"))
-    if new is not None and (old is None or new > old) and (current is None or new > current):
+
+    def later(when: datetime) -> bool:
+        return current is None or when - current > _CYCLE_APART
+
+    if new is not None and (old is None or new > old) and later(new):
         return new
     due, nxt = _ts(claim.get("nextGrantAt")), _ts(state.next_grant_at)
-    if due is not None and nxt is not None and due <= _now() and nxt > due and (current is None or due > current):
+    if due is not None and nxt is not None and due <= _now() and nxt > due and later(due):
         return due
     return None
+
+
+_CYCLE_APART = timedelta(days=20)  # credits are monthly
 
 
 def _start_cycle(claim: dict, state: CreditLink, stamp: datetime) -> None:
@@ -2360,14 +2374,21 @@ def _notice_record(notices: dict, email: str, note: dict) -> dict | None:
             rec = None
     if rec is None:
         rec = notices[name] = {"at": bs._now_iso(), "ts": now, "kind": note["kind"], "line": note["line"], "seen": 0}
-    rec["seen"] = int(rec.get("seen") or 0) + 1
+    if int(rec.get("seen") or 0) < note["need"]:
+        rec["seen"] = int(rec.get("seen") or 0) + 1  # counted up to the run that sends it, no further
     return rec if rec["seen"] >= note["need"] else None
 
 
 def _deliver(rec: dict, email: str, num: str) -> str:
     """Send what a notice still owes on each channel; returns what was done now ("" = nothing)."""
-    if time.time() - float(rec.get("ts") or 0) > _NOTICE_RETRY_S:
+    owed = [c for c, final in (("widget", ("sent", "off")), ("mail", ("sent", "refused"))) if rec.get(c) not in final]
+    if not owed:
         return ""
+    if time.time() - float(rec.get("ts") or 0) > _NOTICE_RETRY_S:
+        if rec.get("gaveUp"):
+            return ""
+        rec["gaveUp"] = True
+        return f"given up after three days: {', '.join(owed)} never took it"
     did = []
     if rec.get("widget") not in ("sent", "off"):
         rec["widget"] = send_widget_notice(rec["kind"], f"{_WIDGET_REASON[rec['kind']]}: {_credit_user(email)}",
@@ -2397,7 +2418,10 @@ def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dic
         for name, rec in notices.items():
             if name.startswith(f"{email}|fail:") and not rec.get("clearedAt"):
                 rec["clearedAt"] = bs._now_iso()
-    for name in [n for n, r in notices.items() if now - float(r.get("ts") or 0) > _NOTICE_KEEP_S]:
+    # Old records go, but never one whose notice this run still names: it would be sent again.
+    live = {f"{email}|{note['key']}" for note in notes}
+    for name in [n for n, r in notices.items() if n.startswith(f"{email}|") and n not in live
+                 and now - float(r.get("ts") or 0) > _NOTICE_KEEP_S]:
         del notices[name]
     for note in notes:
         rec = _notice_record(notices, email, note)
@@ -2454,16 +2478,19 @@ def _claim_linked(sw, num: str, email: str, state: CreditLink, args, claims: dic
         # Linked by a run here that stopped before it could note the result.
         fresh.update(consoleOrgId=state.console_org_id, consoleOrgName=state.console_org_name,
                      linkedAt=state.linked_at, monthlyCreditUsd=state.monthly_credit_usd)
-    renewed = _new_grant(claim, state) if args.dpapi and not held else None
+    # The dates a renewal is read from are only moved on by a run that looked for one: a run
+    # with no --dpapi, or while the credit is held, must not use up the sign of a new credit.
+    looked = bool(args.dpapi) and not held
+    renewed = _new_grant(claim, state) if looked else None
     if renewed is not None:
         if not args.yes:
             return (f"linked to {state.console_org_name}; new credit granted {_utc(renewed.isoformat())}: would "
                     "make its key" + (" and push it to the proxy" if args.push_proxy else ""))
         _start_cycle(claim, state, renewed)
-    elif state.last_grant_at and claim.get("keySha8") and (
+    elif looked and state.last_grant_at and claim.get("keySha8") and (
             "lastGrantAt" not in claim or (_ts(state.last_grant_at) or _now()) > (_ts(claim["lastGrantAt"]) or _now())):
         fresh["lastGrantAt"] = state.last_grant_at  # the grant the present key is for
-    if state.next_grant_at and claim.get("nextGrantAt") != state.next_grant_at:
+    if looked and state.next_grant_at and claim.get("nextGrantAt") != state.next_grant_at:
         fresh["nextGrantAt"] = state.next_grant_at
     if args.yes and (fresh or renewed is not None):
         claim.update(fresh)

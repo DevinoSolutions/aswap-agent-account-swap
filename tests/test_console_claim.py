@@ -1220,13 +1220,35 @@ class TestClaimNotices:
         w.run()
         assert (len(_sent("widget")), len(_sent("mail"))) == (1, 3)
 
-    def test_a_channel_is_given_up_after_three_days(self, tmp_path, monkeypatch):
+    def test_a_channel_is_given_up_after_three_days_and_says_so_once(self, tmp_path, monkeypatch, capsys):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
         MAIL.update(answer="pending", widget="pending")
         w.run()
         _age_notices(w, 3 * 86400 + 60)
         w.run()
+        w.run()
         assert (len(_sent("widget")), len(_sent("mail"))) == (1, 1)
+        assert capsys.readouterr().out.count("given up after three days: widget, mail never took it") == 1
+
+    def test_a_finished_claims_notice_is_not_sent_again_when_its_record_is_old(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run()
+        _age_notices(w, 121 * 86400)
+        w.run()
+        w.run()
+        assert (len(_sent("widget")), len(_sent("mail"))) == (1, 1)
+
+    def test_a_run_with_nothing_new_does_not_rewrite_the_state_file(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run()
+        w.run()
+        before = (tmp_path / cs.CLAIMS_FILE).read_bytes()
+        monkeypatch.setattr(cs, "_claims_save", lambda *a: pytest.fail("nothing changed: nothing to save"))
+        w.run()
+        assert (tmp_path / cs.CLAIMS_FILE).read_bytes() == before
+
+    def test_safe_text_cannot_join_a_key_back_together(self):
+        assert "sk-" not in cs._safe_text("sk-fake\u00a0-not-a-real-key-TAIL said the proxy")
 
     def test_a_machine_with_no_widget_and_a_refused_mail_are_final(self, tmp_path, monkeypatch):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
@@ -1353,8 +1375,13 @@ class TestFailureNotices:
         _at(monkeypatch, "2026-12-10T19:00:00")  # 73 h after the link
         with pytest.raises(SystemExit):
             w.run()
-        assert "no credit granted 73 h after 2026-12-07 18:00Z" in capsys.readouterr().err
+        assert "no credit granted since 2026-12-07 18:00Z (over 72 h)" in capsys.readouterr().err
         assert "check the org's Billing page" in _sent("mail")[0][2]
+        for hour in ("20", "21", "22"):  # the hours after: the same failure, not a new mail each
+            _at(monkeypatch, f"2026-12-10T{hour}:00:00")
+            with pytest.raises(SystemExit):
+                w.run()
+        assert (len(_sent("mail")), len(_sent("widget"))) == (1, 1)
 
 
 class TestRenewal:
@@ -1594,14 +1621,66 @@ class TestRenewalByTheNextDate:
         assert w.created[-1] == ("cool@x.com", API_ORG, "orf-cool-20270106")
         assert w.pushed[-1]["expires_at"] == "2027-02-06T17:40:00Z"
 
-    def test_the_period_start_catching_up_later_is_not_a_second_renewal(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("start", ["2027-01-05T11:40:00Z", "2027-01-06T17:39:00Z", "2027-01-06T17:41:00Z",
+                                       "2027-01-07T23:40:00Z"])
+    def test_the_period_start_catching_up_later_is_not_a_second_renewal(self, tmp_path, monkeypatch, start):
         w = self._january_by_date_only(tmp_path, monkeypatch)
         w.run()
+        january = w.claims()["cool@x.com"]["keySha8"]
+        _at(monkeypatch, "2027-01-08T00:00:00")
+        w.states["cool@x.com"] = _linked(last=start, nxt="2027-02-06T17:40:00Z")
+        w.run()
+        w.run()
+        claim = w.claims()["cool@x.com"]
+        assert len(w.created) == 2 and len(w.pushed) == 2
+        assert (claim["keySha8"], claim["pushed"], claim["lastGrantAt"]) == (january, True, start)
+        assert len(claim["history"]) == 1
+
+    def test_the_next_date_moving_after_a_renewal_read_from_the_period_start_is_not_another(
+            self, tmp_path, monkeypatch):
+        w = TestRenewal()._claimed(tmp_path, monkeypatch)
+        _at(monkeypatch, "2027-01-06T18:00:00")
+        # The period start moved on first; the next date still names the one just passed.
+        w.states["cool@x.com"] = _linked(last="2027-01-05T11:40:00Z", nxt="2027-01-06T17:40:00Z")
+        w.grants, w.next_key = (GRANT, GRANT_2), FAKE_KEY_2
+        w.run()
+        assert len(w.created) == 2
         w.states["cool@x.com"] = _linked(last="2027-01-05T11:40:00Z", nxt="2027-02-06T17:40:00Z")
         w.run()
         w.run()
-        assert len(w.created) == 2 and len(w.pushed) == 2
-        assert w.claims()["cool@x.com"]["lastGrantAt"] == "2027-01-05T11:40:00Z"
+        assert len(w.created) == 2 and len(w.claims()["cool@x.com"]["history"]) == 1
+
+    def test_the_month_after_is_a_renewal_again(self, tmp_path, monkeypatch):
+        w = self._january_by_date_only(tmp_path, monkeypatch)
+        w.run()
+        w.run()
+        _at(monkeypatch, "2027-02-06T18:00:00")
+        w.states["cool@x.com"] = _linked(last="2027-02-06T17:40:00Z", nxt="2027-03-06T17:40:00Z")
+        march = cs.CreditGrant(name="API credit (Ultra)", remaining_usd=200.0, granted_usd=200.0,
+                               expires_at="2027-03-06T17:40:00Z", granted_at="2027-02-06T17:41:00Z", kind="promo")
+        w.grants = (GRANT_2, march)
+        w.next_key = "sk-fake-not-a-real-key-FEB2"
+        w.run()
+        assert w.created[-1] == ("cool@x.com", API_ORG, "orf-cool-20270206")
+        assert w.pushed[-1]["expires_at"] == "2027-03-06T17:40:00Z" and len(w.created) == 3
+
+    def test_a_run_without_dpapi_does_not_use_up_the_sign_of_a_new_credit(self, tmp_path, monkeypatch):
+        w = self._january_by_date_only(tmp_path, monkeypatch)
+        w.states["cool@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.run(dpapi=False, push_proxy=False)  # by hand, to look
+        assert len(w.created) == 1
+        w.run()
+        assert w.created[-1] == ("cool@x.com", API_ORG, "orf-cool-20270106")
+
+    def test_a_credit_released_from_a_hold_is_still_renewed(self, tmp_path, monkeypatch):
+        w = self._january_by_date_only(tmp_path, monkeypatch)
+        w.states["cool@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z",
+                                         grants_held_reason="subscription_not_active")
+        w.run()
+        assert len(w.created) == 1
+        w.states["cool@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.run()
+        assert w.created[-1] == ("cool@x.com", API_ORG, "orf-cool-20270106")
 
     def test_a_next_date_not_yet_passed_is_no_renewal(self, tmp_path, monkeypatch):
         w = TestRenewal()._claimed(tmp_path, monkeypatch)
