@@ -98,8 +98,15 @@ class TestOrgAuto:
     def test_link_credit_org_auto_reads_the_own_console_login(self, tmp_path, monkeypatch, capsys):
         seen: list = []
         _serve(monkeypatch, {"include_candidates=true": (200, ELIGIBLE)}, seen)
-        monkeypatch.setattr(cs, "_console_orgs", lambda root, email, **kw: ("console-sk", OWN_ORGS))
+        asked: list = []
+
+        def console_orgs(root, email, *, auto_login, **kw):
+            asked.append(auto_login)
+            return "console-sk", OWN_ORGS
+
+        monkeypatch.setattr(cs, "_console_orgs", console_orgs)
         cs._link_credit(_sw(tmp_path), SimpleNamespace(account="7", org="auto", yes=False))
+        assert asked == [False], "a dry run never signs in to the Console"
         out = capsys.readouterr().out
         assert f'"console_org_id": "{API_ORG}"' in out and "Own Org" in out
         assert all(s["body"] is None for s in seen), "a dry run never posts"
@@ -676,3 +683,165 @@ class TestOnProd:
     def test_json_carries_it_per_org(self, tmp_path, monkeypatch, capsys):
         printed = self._dashboard(tmp_path, monkeypatch, capsys, [], json=True)
         assert json.loads(printed.out)["accounts"][0]["orgs"][0]["on_prod"] == "not on prod"
+
+
+class TestReviewFindings:
+    """Each pins one finding of the independent review of the claim-due change (2026-12-02)."""
+
+    def test_a_link_that_went_through_but_was_never_noted_is_finished_by_the_next_run(
+            self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+
+        def dies_after_linking(sw, num, email, org, key, state, pick, **kw):
+            w.states[email] = LINKED
+            raise RuntimeError("browser went away")
+
+        monkeypatch.setattr(cs, "send_link", dies_after_linking)
+        with pytest.raises(SystemExit):
+            w.run()
+        assert "FAILED: unexpected RuntimeError" in capsys.readouterr().err
+        assert w.claims()["cool@x.com"]["intendedOrgId"] == API_ORG
+        w.run()
+        out = capsys.readouterr().out
+        assert "linked to Own Org earlier" in out and "proxy: pushed" in out
+        assert w.created == [("cool@x.com", API_ORG, "orf-cool")] and len(w.pushed) == 1
+        assert w.claims()["cool@x.com"]["consoleOrgId"] == API_ORG
+
+    def test_an_intended_link_that_ended_on_another_org_is_not_ours(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": LINKED})
+        cs._claims_save(tmp_path, {"cool@x.com": {"number": "1", "intendedOrgId": "some-other-org"}})
+        w.run()
+        assert (w.created, w.pushed) == ([], [])
+
+    def test_one_accounts_surprise_does_not_cost_the_others_their_claim(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"a@x.com": ELIGIBLE, "b@x.com": ELIGIBLE})
+        real = cs._pick_link_org
+
+        def flaky(sw, email, state, wanted, **kw):
+            if email == "a@x.com":
+                raise KeyError("sk-should-never-be-echoed")
+            return real(sw, email, state, wanted, **kw)
+
+        monkeypatch.setattr(cs, "_pick_link_org", flaky)
+        with pytest.raises(SystemExit):
+            w.run()
+        printed = capsys.readouterr()
+        assert w.linked == [("b@x.com", API_ORG)]
+        assert "unexpected KeyError" in printed.err and "sk-should-never" not in printed.out + printed.err
+
+    def test_a_browser_error_after_the_click_is_settled_by_claude_ais_state(self, tmp_path, monkeypatch):
+        seen: list = []
+        states = iter([LINKED])
+        _serve(monkeypatch, {
+            "include_candidates=true": (200, ELIGIBLE),
+            "include_candidates=false": lambda: (200, next(states)),
+            "/api/quirky-lollipop/link?": (400, ATTESTATION_400),
+        }, seen)
+
+        def crashed(*a, **kw):
+            raise RuntimeError("websocket closed")
+
+        monkeypatch.setattr(cs, "link_in_browser", crashed)
+        cs._link_credit(_sw(tmp_path), SimpleNamespace(account="7", org=API_ORG, yes=True))
+
+    def test_a_browser_error_with_no_link_names_only_its_type(self, tmp_path, monkeypatch):
+        _serve(monkeypatch, {
+            "include_candidates=true": (200, ELIGIBLE),
+            "include_candidates=false": (200, ELIGIBLE),
+            "/api/quirky-lollipop/link?": (400, ATTESTATION_400),
+        }, [])
+
+        def crashed(*a, **kw):
+            raise RuntimeError("detail that is not shown")
+
+        monkeypatch.setattr(cs, "link_in_browser", crashed)
+        with pytest.raises(cs.ConsoleError, match=r"could not be driven \(RuntimeError\)"):
+            cs._link_credit(_sw(tmp_path), SimpleNamespace(account="7", org=API_ORG, yes=True))
+
+    def test_a_key_put_in_the_wrong_org_is_never_pushed(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        monkeypatch.setattr(cs, "create_key", lambda *a, **k: {"id": "apikey_x", "raw_key": FAKE_KEY,
+                                                                "wrongOrg": True})
+        with pytest.raises(SystemExit):
+            w.run()
+        assert not w.claims()["cool@x.com"].get("keySha8")
+        with pytest.raises(SystemExit):
+            w.run()
+        assert w.pushed == [] and "apikey_x in another org" in capsys.readouterr().err
+
+    def test_a_replaced_key_is_pushed_again(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run()
+        claims = w.claims()
+        claims["cool@x.com"]["keySha8"] = "0badc0de"  # as after a revoke and a new key
+        assert not cs._claim_pushed(claims["cool@x.com"])
+        assert cs._claim_pushed(w.claims()["cool@x.com"])
+
+    def test_a_409_counts_only_when_the_proxy_lists_this_key(self, monkeypatch):
+        _serve(monkeypatch, {"/api/admin/paid-keys": (409, "{}")}, [])
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        monkeypatch.setattr(cs, "fetch_prod_paid_keys", lambda: [{"fp8": "00000000"}])
+        assert cs.push_paid_key(FAKE_KEY, **TestPushProxy.ARGS)[0] == "failed"
+        monkeypatch.setattr(cs, "fetch_prod_paid_keys", lambda: [{"fp8": cs.key_fingerprint(FAKE_KEY)}])
+        assert cs.push_paid_key(FAKE_KEY, **TestPushProxy.ARGS)[0] == "pushed"
+
+    def test_two_runs_at_once_are_refused(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        with cs._claim_lock(tmp_path):
+            with pytest.raises(cs.ConsoleError, match="another aswap console claim-due is running"):
+                w.run()
+            w.run(yes=False)  # a dry run reads only
+        assert w.linked == []
+        w.run()
+        assert w.linked == [("cool@x.com", API_ORG)] and not (tmp_path / cs._CLAIM_LOCK).exists()
+
+    def test_a_lock_left_by_a_killed_run_expires(self, tmp_path):
+        import os
+
+        lock = tmp_path / cs._CLAIM_LOCK
+        lock.write_text("1")
+        old = lock.stat().st_mtime - cs._CLAIM_LOCK_STALE_S - 60
+        os.utime(lock, (old, old))
+        with cs._claim_lock(tmp_path):
+            pass
+
+    def test_a_corrupt_claims_file_stops_the_run(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        (tmp_path / cs.CLAIMS_FILE).write_text("{not json")
+        with pytest.raises(cs.ConsoleError, match="cannot be read"):
+            w.run()
+        assert w.linked == []
+
+    def test_with_yes_a_missing_claude_ai_session_is_a_failure(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.sw._sessions.forget(("cool@x.com", "chat-1"))
+        w.run(yes=False)
+        assert "skipped: no claude.ai session" in capsys.readouterr().out
+        with pytest.raises(SystemExit):
+            w.run()
+        assert "FAILED: no claude.ai session" in capsys.readouterr().err
+
+    def test_a_bad_proxy_override_stops_before_anything_is_made(self, tmp_path, monkeypatch):
+        from claude_swap import endpoints
+
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        monkeypatch.setenv(cs.PROXY_BASE_ENV, "http://example.com")
+        with pytest.raises(endpoints.EndpointOverrideError):
+            w.run()
+        assert (w.linked, w.created) == ([], [])
+
+    def test_an_adopted_key_waits_for_the_grant_before_it_is_sent(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, grants=())
+        w.keys.append(cs.ApiKey(id="apikey_new", name="orf-cool", last4=FAKE_KEY[-4:], created_at=None,
+                                status="active", workspace_id="default"))
+        w.dpapi["anthropic-credit-cool"] = FAKE_KEY
+        (tmp_path / "secrets" / "anthropic-credit-cool.dpapi").write_bytes(b"ciphertext")
+        w.run()
+        assert w.pushed == [] and "credit not granted yet" in capsys.readouterr().out
+        w.grants = (GRANT,)
+        w.run()
+        assert [p["grant_usd"] for p in w.pushed] == [200.0]
+
+    def test_the_dialog_script_looks_for_the_terms_line_and_reads_the_picker(self):
+        assert 'a[href*="api-credits-for-subscribers"]' in cs._DIALOG_JS
+        assert "ours:" in cs._DIALOG_JS and "picked:" in cs._DIALOG_JS

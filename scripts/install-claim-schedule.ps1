@@ -53,8 +53,14 @@ if ($Remove) {
     return
 }
 
-$StartUtc = [datetime]::SpecifyKind($StartUtc, [DateTimeKind]::Utc)
-$EndUtc = [datetime]::SpecifyKind($EndUtc, [DateTimeKind]::Utc)
+# A value given on the command line arrives as local time (PowerShell converts "…Z" itself);
+# one with no zone is taken as UTC, as the parameter names say.
+function ConvertTo-Utc([datetime]$Value) {
+    if ($Value.Kind -eq [DateTimeKind]::Local) { return $Value.ToUniversalTime() }
+    return [datetime]::SpecifyKind($Value, [DateTimeKind]::Utc)
+}
+$StartUtc = ConvertTo-Utc $StartUtc
+$EndUtc = ConvertTo-Utc $EndUtc
 if ($EndUtc -le $StartUtc) { throw 'EndUtc must be after StartUtc.' }
 if ($EndUtc -le [datetime]::UtcNow) { throw "The window ended at $($EndUtc.ToString('u')): nothing to schedule." }
 
@@ -67,7 +73,8 @@ $log = Join-Path $dir 'claim-due.log'
 $runner = Join-Path $dir 'claim-due-run.ps1'
 
 # The runner: one dated header, then aswap's own output (stdout and stderr, in order)
-# appended as UTF-8 with no colour codes, then its exit code.
+# appended line by line as it arrives (a run that is killed still leaves what it did),
+# as UTF-8 with no colour codes, then its exit code.
 $runnerText = @"
 `$ErrorActionPreference = 'Continue'
 `$env:PYTHONIOENCODING = 'utf-8'
@@ -78,14 +85,15 @@ $runnerText = @"
 `$aswap = '$($aswap.Replace("'", "''"))'
 `$utf8 = New-Object Text.UTF8Encoding `$false
 `$stamp = [datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss') + 'Z'
-`$lines = @("=== `$stamp aswap console claim-due --yes --dpapi --push-proxy")
-`$lines += & `$aswap console claim-due --yes --dpapi --push-proxy 2>&1 | ForEach-Object { "`$_" }
+[IO.File]::AppendAllLines(`$log, [string[]]@("=== `$stamp aswap console claim-due --yes --dpapi --push-proxy"), `$utf8)
+& `$aswap console claim-due --yes --dpapi --push-proxy 2>&1 |
+    ForEach-Object { [IO.File]::AppendAllLines(`$log, [string[]]@("`$_"), `$utf8) }
 `$code = `$LASTEXITCODE
-`$lines += "=== exit `$code"
-[IO.File]::AppendAllLines(`$log, [string[]]`$lines, `$utf8)
+[IO.File]::AppendAllLines(`$log, [string[]]@("=== exit `$code"), `$utf8)
 exit `$code
 "@
-Set-Content -Path $runner -Value $runnerText -Encoding UTF8
+# With a BOM, so Windows PowerShell 5.1 (which runs it) reads a non-ASCII path right.
+[IO.File]::WriteAllText($runner, $runnerText, (New-Object Text.UTF8Encoding $true))
 
 $startLocal = [datetime]::SpecifyKind($StartUtc, [DateTimeKind]::Utc).ToLocalTime()
 $endLocal = [datetime]::SpecifyKind($EndUtc, [DateTimeKind]::Utc).ToLocalTime()

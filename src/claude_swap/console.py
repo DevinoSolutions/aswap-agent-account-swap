@@ -744,6 +744,7 @@ def _is_link_request(url: str) -> bool:
 # carries their ``terms_version``), Cancel and the submit button. With no org
 # to link the section holds a link to the Console instead of a button.
 _SECTION_TITLE = "API credits"
+_TERMS_DOC = "api-credits-for-subscribers"
 _SECTION_FIND_JS = (
     "const sec = [...document.querySelectorAll('section')].find(s => {"
     " const h = s.querySelector('h1,h2,h3,h4');"
@@ -772,9 +773,28 @@ _DIALOG_JS = (
     " const combo = d.querySelector('[role=combobox]');"
     " const alert = d.querySelector('[role=alert]');"
     " return {open: true, text: (d.innerText || '').slice(0, 600),"
+    # The Link dialog is the one whose terms line links the credit programme's page.
+    f"  ours: !!d.querySelector('a[href*=\"{_TERMS_DOC}\"]'),"
     "  submit: submit && !submit.disabled ? box(submit) : null,"
     "  combo: combo ? box(combo) : null,"
+    "  picked: combo ? (combo.value || combo.innerText || '').trim() : null,"
     "  alert: alert ? (alert.innerText || '').trim().slice(0, 200) : null}; })())"
+)
+# The element each click is meant for, to check the click point really lands on it.
+_SECTION_BUTTON_EL = (
+    "(() => {" + _SECTION_FIND_JS +
+    " if (!sec) return null; const b = [...sec.querySelectorAll('button')].filter(b => !b.disabled);"
+    " return b.length === 1 ? b[0] : null; })()"
+)
+_DIALOG_EL = (
+    "(() => {" + _SECTION_FIND_JS +
+    " const all = [...document.querySelectorAll('[role=dialog]')]"
+    ".filter(d => !(sec && d.contains(sec)) && box(d));"
+    " const d = all[all.length - 1]; return d ? d.querySelector(%s) : null; })()"
+)
+_OPTION_EL = (
+    "(name => [...document.querySelectorAll('[role=option]')]"
+    ".find(o => (o.innerText || '').includes(name)) || null)(%s)"
 )
 _OPTION_JS = (
     "JSON.stringify((name => { for (const o of document.querySelectorAll('[role=option]')) {"
@@ -801,6 +821,23 @@ async def _nd_press(tab, spot: list[float]) -> None:
         await tab.send(cdp.input_.dispatch_mouse_event(
             type_=kind, x=spot[0], y=spot[1], button=cdp.input_.MouseButton.LEFT, click_count=1,
         ))
+
+
+async def _nd_press_on(tab, spot: list[float], element_js: str, what: str) -> None:
+    """Click ``spot`` only if the page's topmost element there is (inside) ``element_js``.
+
+    The click is a real mouse click at coordinates: if an overlay or another
+    dialog covers the button, or it moved, the click would land on something
+    else. On a billing page that must never happen, so nothing is pressed.
+    """
+    hit = await tab.evaluate(
+        "(() => { const t = " + element_js + ";"
+        f" const e = document.elementFromPoint({float(spot[0])}, {float(spot[1])});"
+        " return !!(t && e && (t === e || t.contains(e))); })()"
+    )
+    if hit is not True:
+        raise ConsoleError(f"{what} was covered or moved: nothing was pressed")
+    await _nd_press(tab, spot)
 
 
 async def _nd_still(tab, js: str, pick, what: str, timeout_s: float) -> tuple[object, list[float]]:
@@ -873,8 +910,8 @@ async def _nd_billing_page(root: Path, email: str, session_key: str, chat_org: s
                 if not _is_link_request(ev.request.url):
                     return
                 if ev.response_status_code is None and ev.response_error_reason is None:
-                    why = link_guard(ev.request.method, ev.request.url, _posted_body(ev.request),
-                                     chat_org, console_org_id or "")
+                    why = "a link while only reading the page" if console_org_id is None else link_guard(
+                        ev.request.method, ev.request.url, _posted_body(ev.request), chat_org, console_org_id)
                     if why:
                         post["blocked"] = why
                         stopped = True
@@ -904,7 +941,9 @@ async def _nd_billing_page(root: Path, email: str, session_key: str, chat_org: s
             await tab.send(cdp.page.set_web_lifecycle_state(state="active"))
         # Enabled after the page load, which Fetch does not survive across a navigation.
         await tab.send(cdp.fetch.enable(patterns=[
-            cdp.fetch.RequestPattern(url_pattern="*/api/quirky-lollipop/link?*", request_stage=stage)
+            # Wider than the link's own URL (it also pauses link-state reads, which are let
+            # through): the handler decides, so a changed query cannot slip past the hold.
+            cdp.fetch.RequestPattern(url_pattern="*/api/quirky-lollipop/link*", request_stage=stage)
             for stage in (cdp.fetch.RequestStage.REQUEST, cdp.fetch.RequestStage.RESPONSE)
         ]))
         deadline = time.monotonic() + 60
@@ -923,31 +962,35 @@ async def _nd_billing_page(root: Path, email: str, session_key: str, chat_org: s
                 "claude.ai's Billing page offers no single Link button in API credits "
                 f"({' / '.join((section.get('text') or '').split(chr(10)))[:200]})"
             )
+        before = await _nd_json(tab, _DIALOG_JS)
+        if isinstance(before, dict) and before.get("open"):
+            raise ConsoleError("claude.ai's Billing page has another dialog open: nothing was pressed")
         _, spot = await _nd_still(
             tab, _SECTION_JS,
             lambda s: s["buttons"][0]["spot"] if isinstance(s, dict) and len(s.get("buttons") or []) == 1 else None,
             "claude.ai's Billing page showed no Link button to press", 20,
         )
-        await _nd_press(tab, spot)
-        dialog, submit = await _nd_still(
-            tab, _DIALOG_JS, lambda d: d.get("submit") if isinstance(d, dict) else None,
-            "the Link dialog offered no organization to link", 45,
-        )
-        if org_name and org_name not in (dialog.get("text") or "") and dialog.get("combo"):
+        await _nd_press_on(tab, spot, _SECTION_BUTTON_EL, "the API credits Link button")
+
+        def ready(d) -> list[float] | None:
+            # Only the Link dialog itself (its terms line), with its submit button enabled.
+            return d.get("submit") if isinstance(d, dict) and d.get("ours") else None
+
+        dialog, _ = await _nd_still(tab, _DIALOG_JS, ready, "the Link dialog offered no organization to link", 45)
+        if org_name and dialog.get("combo") and dialog.get("picked") != org_name:
             # Several linkable orgs: none is preselected. Pick ours by name; the held
             # request is still checked against its id before it leaves.
-            await _nd_press(tab, dialog["combo"])
+            await _nd_press_on(tab, dialog["combo"], _DIALOG_EL % json.dumps("[role=combobox]"),
+                               "the Link dialog's organization picker")
             _, option = await _nd_still(
                 tab, _OPTION_JS % json.dumps(org_name), lambda s: s,
                 f"the Link dialog's picker did not list {org_name}", 15,
             )
-            await _nd_press(tab, option)
-            dialog, submit = await _nd_still(
-                tab, _DIALOG_JS, lambda d: d.get("submit") if isinstance(d, dict) else None,
-                "the Link dialog lost its Link button", 15,
-            )
+            await _nd_press_on(tab, option, _OPTION_EL % json.dumps(org_name), f"the picker's {org_name}")
         await asyncio.sleep(1.0)  # the dialog arms its submit button a moment after opening
-        await _nd_press(tab, submit)
+        _, submit = await _nd_still(tab, _DIALOG_JS, ready, "the Link dialog lost its Link button", 15)
+        await _nd_press_on(tab, submit, _DIALOG_EL % json.dumps("button[type=submit]"),
+                           "the Link dialog's Link button")
         deadline = time.monotonic() + timeout_s
         challenge = 0
         while not post.get("done"):
@@ -1589,7 +1632,7 @@ def send_link(sw, num: str, email: str, org: str, key: str, state: CreditLink, p
                    "in aswap's browser"))
         try:
             link_in_browser(sw.backup_dir, email, key, org, pick["id"], pick.get("name"), chrome=chrome)
-        except bs.BillingSessionError as page_error:
+        except Exception as page_error:  # noqa: BLE001 - a browser error after the click is not "not linked"
             # The page's request may still have been sent: claude.ai's state decides.
             failure = page_error
     after = _confirm_linked(key, org, 1 if isinstance(failure, LinkRefused) else _CONFIRM_TRIES)
@@ -1600,8 +1643,10 @@ def send_link(sw, num: str, email: str, org: str, key: str, state: CreditLink, p
                 f"({after.console_org_id}), not {pick['id']}"
             )
         return after
-    if failure is not None:
+    if isinstance(failure, bs.BillingSessionError):
         raise ConsoleError(str(failure))
+    if failure is not None:
+        raise ConsoleError(f"the Billing page could not be driven ({type(failure).__name__})")
     raise ConsoleError(f"the link was sent but claude.ai still says: {_credit_text(after, None)}")
 
 
@@ -1647,8 +1692,9 @@ def _link_credit(sw, args) -> None:
         raise ConsoleError(f"{email}'s credit is already linked to {state.console_org_name} (a link is permanent)")
     if state.status != "eligible":
         raise ConsoleError(f"{email} cannot link a credit: {_credit_text(state, None)}")
-    pick = _pick_link_org(sw, email, state, args.org, auto_login=not getattr(args, "no_login", False),
-                          chrome=chrome)
+    # A dry run never signs in: --org auto then needs the Console session to exist already.
+    pick = _pick_link_org(sw, email, state, args.org,
+                          auto_login=bool(args.yes) and not getattr(args, "no_login", False), chrome=chrome)
     path, body = link_request(org, pick["id"], state.terms_version)
     print(f"  {num}: {email}  link the monthly API credit to {accent(pick['name'] or pick['id'])} ({pick['id']})")
     print(dimmed("     PERMANENT: claude.ai never lets this plan link another org."))
@@ -1683,11 +1729,42 @@ _ADMIN_KEY_ENVS = ("ORF_ADMIN_KEY", "PROD_ADMIN_API_KEY")
 
 
 def _claims_load(root: Path) -> dict:
+    path = Path(root) / CLAIMS_FILE
     try:
-        data = json.loads((Path(root) / CLAIMS_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
-    return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        # Read as empty, every link made here would look "linked by hand" and never get its key.
+        raise ConsoleError(f"{path} cannot be read: fix or restore it before claiming") from None
+    if not isinstance(data, dict):
+        raise ConsoleError(f"{path} is not a claims file: fix or restore it before claiming")
+    return {k: v for k, v in data.items() if isinstance(v, dict)}
+
+
+_CLAIM_LOCK = "console_claims.lock"
+_CLAIM_LOCK_STALE_S = 2 * 3600.0
+
+
+@contextlib.contextmanager
+def _claim_lock(root: Path):
+    """One ``claim-due --yes`` at a time: two would each see "no key yet" and make one."""
+    path = Path(root) / _CLAIM_LOCK
+    with contextlib.suppress(OSError):
+        if time.time() - path.stat().st_mtime > _CLAIM_LOCK_STALE_S:
+            path.unlink()  # left by a run that was killed
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    except FileExistsError:
+        raise ConsoleError("another aswap console claim-due is running (or was killed under two hours "
+                           f"ago: {path})") from None
+    try:
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
 
 
 def _claims_save(root: Path, claims: dict) -> None:
@@ -1821,7 +1898,11 @@ def push_paid_key(raw_key: str, *, label: str, org: str | None, expires_at: str 
     if 200 <= status < 300:
         return "pushed", f"HTTP {status}"
     if status == 409:
-        return "pushed", "already on the proxy (409)"
+        # "Already there" counts only when the proxy lists this very key.
+        rows = fetch_prod_paid_keys()
+        if rows is not None and any(r.get("fp8") == key_fingerprint(raw_key) for r in rows):
+            return "pushed", "already on the proxy (409)"
+        return "failed", "proxy HTTP 409 and it does not list this key"
     code = bs.error_code(text)
     return "failed", f"proxy HTTP {status}" + (f" ({code})" if code else "")
 
@@ -1841,7 +1922,12 @@ def _claim_key(sw, num: str, email: str, claim: dict, args, ctx: dict) -> tuple[
     user = _credit_user(email)
     name, dpapi_name = f"orf-{user}", f"anthropic-credit-{user}"
     dest = _DPAPI_DIR / f"{dpapi_name}.dpapi"
-    if claim.get("keySha8") and dest.exists():
+    if claim.get("wrongOrgKeyId"):
+        raise ConsoleError(
+            f"the Console put key {claim['wrongOrgKeyId']} in another org than {claim.get('consoleOrgId')}: "
+            f"revoke it, delete {dest} and remove wrongOrgKeyId from {CLAIMS_FILE}"
+        )
+    if claim.get("keySha8") and claim.get("expiresAt") and dest.exists():
         return True, f"key {name} …{claim.get('keyLast4')} in dpapi"
     ckey, orgs = _console_orgs(sw.backup_dir, email, auto_login=not ctx["no_login"],
                                chrome=args.chrome, out=ctx["out"])
@@ -1861,6 +1947,8 @@ def _claim_key(sw, num: str, email: str, claim: dict, args, ctx: dict) -> tuple[
         if not any(k.last4 == raw[-4:] for k in c_org.keys if k.status == "active"):
             raise ConsoleError(f"{dest} exists but is not an active key of {c_org.name}: not overwritten")
         claim.update(keyName=name, keyLast4=raw[-4:], keySha8=key_fingerprint(raw), dpapi=dpapi_name)
+        if grant is None and not claim.get("expiresAt"):
+            return False, f"key {name} …{raw[-4:]} in dpapi; credit not granted yet: sent on a later run"
         return True, f"key {name} …{raw[-4:]} in dpapi"
     if named:
         raise ConsoleError(
@@ -1878,16 +1966,23 @@ def _claim_key(sw, num: str, email: str, claim: dict, args, ctx: dict) -> tuple[
         error(f"Error: key {made.get('id')} was created but DPAPI encrypt failed; "
               f"delete it: aswap console revoke-key {num} {made.get('id')} --yes")
         raise
+    if made.get("wrongOrg"):
+        # Never noted as the claim's key: a later run must not hand it to the proxy.
+        claim["wrongOrgKeyId"] = made.get("id")
+        raise ConsoleError(f"the Console put key {made.get('id')} in another org than {c_org.uuid}: check it")
     claim.update(keyName=name, keyId=made.get("id"), keyLast4=raw[-4:], keySha8=key_fingerprint(raw),
                  dpapi=dpapi_name)
-    if made.get("wrongOrg"):
-        raise ConsoleError(f"the Console put key {made.get('id')} in another org than {c_org.uuid}: check it")
     return True, f"created key {name} …{raw[-4:]} sha8 {claim['keySha8']} -> dpapi {dest}"
+
+
+def _claim_pushed(claim: dict) -> bool:
+    """The proxy holds the claim's current key (not one it replaced)."""
+    return bool(claim.get("keySha8")) and claim.get("pushedSha8") == claim.get("keySha8")
 
 
 def _claim_push(email: str, claim: dict) -> tuple[bool, str]:
     """Send the claimed key to the proxy: ``(nothing left to retry, what happened)``."""
-    if claim.get("pushed"):
+    if _claim_pushed(claim):
         return True, "proxy: already has it"
     raw = dpapi_decrypt_key(claim["dpapi"])
     if key_fingerprint(raw) != claim.get("keySha8"):
@@ -1897,7 +1992,7 @@ def _claim_push(email: str, claim: dict) -> tuple[bool, str]:
         expires_at=claim.get("expiresAt"), grant_usd=claim.get("grantUsd"),
     )
     if result == "pushed":
-        claim.update(pushed=True, pushedAt=bs._now_iso())
+        claim.update(pushed=True, pushedSha8=claim["keySha8"], pushedAt=bs._now_iso())
         return True, f"proxy: pushed ({why})"
     if result == "pending":
         return True, f"proxy: PENDING, {why}; the key stays in dpapi and a later run sends it"
@@ -1920,17 +2015,29 @@ def _claim_finish(sw, num: str, email: str, claims: dict, args, ctx: dict) -> st
 
 def _claim_one(sw, num: str, email: str, org: str, args, claims: dict, ctx: dict) -> str:
     """One account of ``claim-due``; returns its summary (raises on a failure)."""
+    # With --yes an unreadable account is a failure, not a skip: its credit would go unclaimed unseen.
     key = _claude_session(sw, email, org)
     if not key or not org:
+        if args.yes:
+            raise ConsoleError(f"no claude.ai session (aswap login {num} --auto)")
         return f"skipped: no claude.ai session (aswap login {num} --auto)"
     try:
         state = fetch_credit_link(key, org, candidates=True)
     except bs.SessionExpired:
+        if args.yes:
+            raise ConsoleError(f"claude.ai session expired (aswap login {num} --auto)") from None
         return f"skipped: claude.ai session expired (aswap login {num} --auto)"
     claim = claims.get(email)
     if state.status == "linked":
-        ours = claim is not None and claim.get("consoleOrgId") == state.console_org_id
-        todo = ours and args.dpapi and not (claim.get("keySha8") and (claim.get("pushed") or not args.push_proxy))
+        # Ours: linked by a run here, even one that stopped before it could note the result.
+        ours = claim is not None and state.console_org_id in (claim.get("consoleOrgId"),
+                                                              claim.get("intendedOrgId"))
+        if ours and not claim.get("consoleOrgId") and args.yes:
+            claim.update(consoleOrgId=state.console_org_id, consoleOrgName=state.console_org_name,
+                         linkedAt=state.linked_at, monthlyCreditUsd=state.monthly_credit_usd)
+            _claims_save(sw.backup_dir, claims)
+        todo = ours and args.dpapi and not (claim.get("keySha8") and claim.get("expiresAt")
+                                            and (_claim_pushed(claim) or not args.push_proxy))
         if not todo:
             return f"skipped: already {_credit_text(state, None)}"
         if not args.yes:
@@ -1957,11 +2064,12 @@ def _claim_one(sw, num: str, email: str, org: str, args, claims: dict, ctx: dict
         ctx["logins"] += 1
     pick = _pick_link_org(sw, email, state, "auto", auto_login=not ctx["no_login"],
                           chrome=args.chrome, out=ctx["out"])
+    # Noted before the link is sent: if this run dies mid-link, the next one knows the link is ours.
+    claims[email] = {"number": num, "intendedOrgId": pick["id"], "linkStartedAt": bs._now_iso()}
+    _claims_save(sw.backup_dir, claims)
     after = send_link(sw, num, email, org, key, state, pick, chrome=args.chrome, out=ctx["out"])
-    claims[email] = {
-        "number": num, "consoleOrgId": after.console_org_id, "consoleOrgName": after.console_org_name,
-        "linkedAt": after.linked_at, "monthlyCreditUsd": after.monthly_credit_usd,
-    }
+    claims[email].update(consoleOrgId=after.console_org_id, consoleOrgName=after.console_org_name,
+                         linkedAt=after.linked_at, monthlyCreditUsd=after.monthly_credit_usd)
     _claims_save(sw.backup_dir, claims)
     return f"LINKED to {after.console_org_name}; " + _claim_finish(sw, num, email, claims, args, ctx)
 
@@ -1970,11 +2078,22 @@ def _claim_due(sw, args) -> None:
     """Link every plan whose credit is linkable now, make its key, hand it to the proxy."""
     if args.dpapi and not _dpapi_supported():
         raise ConsoleError("DPAPI encryption is only available on Windows")
+    if args.push_proxy:
+        _proxy_base()  # a bad override stops the run here, not after a key was made
+    if not args.yes:
+        print(dimmed("  dry run: nothing is linked, created or sent; add --yes to do it"))
+        failed = _claim_run(sw, args)
+    else:
+        with _claim_lock(sw.backup_dir):
+            failed = _claim_run(sw, args)
+    if failed:
+        sys.exit(1)
+
+
+def _claim_run(sw, args) -> int:
     claims = _claims_load(sw.backup_dir)
     ctx = {"no_login": args.no_login, "logins": 0, "out": print}
     failed = 0
-    if not args.yes:
-        print(dimmed("  dry run: nothing is linked, created or sent; add --yes to do it"))
     for num, email, org in _accounts(sw, args.accounts):
         if _excluded(num):
             print(f"  #{num} {email}: skipped: never touched by batch operations")
@@ -1989,6 +2108,11 @@ def _claim_due(sw, args) -> None:
         except (bs.BillingSessionError, FileNotFoundError) as e:
             failed += 1
             text = "FAILED: " + (str(e) if not isinstance(e, FileNotFoundError) else f"not found: {e}")
+        except Exception as e:  # noqa: BLE001 - one account's surprise must not cost the others their claim
+            failed += 1
+            text = f"FAILED: unexpected {type(e).__name__} (run with --debug on this account to see it)"
+            if getattr(args, "debug", False):
+                raise
         line = f"  #{num} {email}: {text}"
         if text.startswith("FAILED"):
             error(line)
@@ -1997,8 +2121,7 @@ def _claim_due(sw, args) -> None:
         else:
             print(accent(line))
         sys.stdout.flush()
-    if failed:
-        sys.exit(1)
+    return failed
 
 
 def _login(sw, args) -> None:
