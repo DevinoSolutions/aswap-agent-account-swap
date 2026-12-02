@@ -53,6 +53,10 @@ LOGIN_TIMEOUT_S = 300.0
 # Between two hands-free sign-ins of one run: never a burst of sign-in mails.
 LOGIN_PACE_S = 20.0
 
+# Accounts excluded from batch console operations (status, create-key, etc.)
+# when no specific accounts are named. #14 = Mythos/CVP — must never be touched.
+_BATCH_EXCLUDE: set[int] = {14}
+
 _LINK_STATE = "/api/quirky-lollipop/link-state?organization_uuid={org}&include_candidates={cand}"
 _LINK = "/api/quirky-lollipop/link?organization_uuid={org}"
 _KEYS = "/api/console/organizations/{org}/api_keys?limit=1000&order=desc&include_archived=false"
@@ -956,7 +960,8 @@ def _accounts(sw, wanted: list[str]) -> list[tuple[str, str, str]]:
             num, email, org = sw.resolve_account(a)
             out.append((str(num), email, org or ""))
         return out
-    return [(str(n), e, o or "") for n, e, _on, o, _a, _c, _al in sw._build_accounts_info()]
+    return [(str(n), e, o or "") for n, e, _on, o, _a, _c, _al in sw._build_accounts_info()
+            if n not in _BATCH_EXCLUDE]
 
 
 def _status(sw, args) -> None:
