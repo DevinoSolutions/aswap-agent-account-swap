@@ -2391,13 +2391,22 @@ def send_widget_notice(kind: str, reason: str, details: str) -> str:
     arguments of ``-File``, which PowerShell takes as they are (``$200``
     stays ``$200``).
     """
+    return _widget_run("-Kind", "blocker" if kind == "failure" else "attention",
+                       "-Reason", reason, "-Details", details)
+
+
+def resolve_widget_notice() -> str:
+    """Clear this session's blocker in the magent widget (``needs-you.ps1 -Name <name> -Resolve``):
+    ``"sent"``, ``"pending"`` (it did not take it) or ``"off"`` (no widget here)."""
+    return _widget_run("-Resolve")
+
+
+def _widget_run(*args: str) -> str:
     script = Path(os.environ.get(NOTICE_SCRIPT_ENV) or Path.home() / ".claude" / "scripts" / "needs-you.ps1")
     if not _widget_supported() or not script.is_file():
         return "off"
     cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-           "-Name", os.environ.get(NOTICE_NAME_ENV) or DEFAULT_NOTICE_NAME,
-           "-Kind", "blocker" if kind == "failure" else "attention",
-           "-Reason", reason, "-Details", details]
+           "-Name", os.environ.get(NOTICE_NAME_ENV) or DEFAULT_NOTICE_NAME, *args]
     try:
         done = subprocess.run(cmd, capture_output=True, timeout=45, stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError):
@@ -2429,7 +2438,9 @@ def _notice_record(notices: dict, email: str, note: dict) -> dict | None:
     rec = notices.get(name)
     if rec is not None and rec.get("clearedAt"):
         if now - float(rec.get("ts") or 0) < _NOTICE_QUIET_S:
-            rec.pop("clearedAt")  # the same trouble is back within a day: already told
+            rec.pop("clearedAt")  # the same trouble is back within a day: the mail is not sent again
+            if rec.pop("resolved", None) == "sent" and rec.get("widget") == "sent":
+                rec["widget"] = "again"  # but its badge was taken off the widget: put it back
         else:
             rec = None
     if rec is None:
@@ -2451,6 +2462,7 @@ def _deliver(rec: dict, email: str, num: str) -> str:
         return f"given up after three days: {', '.join(owed)} never took it"
     did = []
     if rec.get("widget") not in ("sent", "off"):
+        # "again": the same failure back within a day of being resolved; the retry window is its first day.
         rec["widget"] = send_widget_notice(rec["kind"], f"{_WIDGET_REASON[rec['kind']]}: {_credit_user(email)}",
                                            rec["line"])
         did.append(f"widget {rec['widget']}")
@@ -2474,12 +2486,19 @@ def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dic
     notices = claims.setdefault(NOTICES_KEY, {})
     before = json.dumps(notices, sort_keys=True)
     now = time.time()
-    if clean:
-        for name, rec in notices.items():
-            if name.startswith(f"{email}|fail:") and not rec.get("clearedAt"):
-                rec["clearedAt"] = bs._now_iso()
-    # Old records go, but never one whose notice this run still names: it would be sent again.
     live = {f"{email}|{note['key']}" for note in notes}
+    mine = [n for n in notices if n.startswith(f"{email}|fail:") and n not in live]
+    for name in mine:
+        rec = notices[name]
+        if "widget" not in rec and "mail" not in rec:
+            # Counted but never told, and this run did not fail that way: "runs in a row" starts
+            # over, so a proxy that fails three times, works, and fails three times is never told.
+            del notices[name]
+        elif clean and not rec.get("clearedAt"):
+            rec["clearedAt"] = bs._now_iso()
+    if clean:
+        _resolve_blocker(notices)
+    # Old records go, but never one whose notice this run still names: it would be sent again.
     for name in [n for n, r in notices.items() if n.startswith(f"{email}|") and n not in live
                  and now - float(r.get("ts") or 0) > _NOTICE_KEEP_S]:
         del notices[name]
@@ -2490,6 +2509,23 @@ def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dic
             print(dimmed(f"     notice: {rec['line']} ({did})"))
     if json.dumps(notices, sort_keys=True) != before:
         _claims_save(sw.backup_dir, claims)
+
+
+def _resolve_blocker(notices: dict) -> None:
+    """Take the "Credit claim failed" badge off the widget once its failures are over.
+
+    The widget clears by session name, not by notice, so it is done only
+    when no account has a failure still showing; then once, and noted on
+    each record it was for (``resolved``), whatever the widget answered.
+    """
+    fails = [r for n, r in notices.items() if "|fail:" in n and r.get("widget") in ("sent", "again")]
+    owed = [r for r in fails if r.get("clearedAt") and "resolved" not in r]
+    if not owed or any(not r.get("clearedAt") for r in fails):
+        return
+    answer = resolve_widget_notice()
+    for rec in owed:
+        rec["resolved"] = answer
+    print(dimmed(f"     notice: the failure is over, widget blocker resolve {answer}"))
 
 
 def _claim_finish(sw, num: str, email: str, claims: dict, args, ctx: dict) -> str:
