@@ -2384,34 +2384,50 @@ def _widget_supported() -> bool:
 
 
 def send_widget_notice(kind: str, reason: str, details: str) -> str:
-    """One alert in the magent widget: ``"sent"``, ``"pending"`` (try again) or ``"off"`` (no widget here).
+    """One alert in the magent widget: ``"sent"`` (``"sent <id>"`` when the widget names the
+    item it filed), ``"pending"`` (try again) or ``"off"`` (no widget here).
 
     ``attention`` for a reminder or a claim, ``blocker`` for a failure that
     needs a person. Never ``-Force`` or ``-Blink``. The texts are passed as
     arguments of ``-File``, which PowerShell takes as they are (``$200``
     stays ``$200``).
     """
-    return _widget_run("-Kind", "blocker" if kind == "failure" else "attention",
-                       "-Reason", reason, "-Details", details)
+    status, out = _widget_run("-Kind", "blocker" if kind == "failure" else "attention",
+                              "-Reason", reason, "-Details", details)
+    filed = _WIDGET_FILED.search(out) if status == "sent" else None
+    return f"sent {filed.group(1)}" if filed else status
 
 
-def resolve_widget_notice() -> str:
-    """Clear this session's blocker in the magent widget (``needs-you.ps1 -Name <name> -Resolve``):
-    ``"sent"``, ``"pending"`` (it did not take it) or ``"off"`` (no widget here)."""
-    return _widget_run("-Resolve")
+def resolve_widget_notice(item_id: str) -> str:
+    """Clear ONE item in the magent widget (``needs-you.ps1 -Name <name> -Resolve -Id <id>``):
+    ``"sent"``, ``"pending"`` (it did not take it) or ``"off"`` (no widget here).
+
+    Always by id: without one the script clears everything the session has
+    open, other accounts' notices and other tools' blockers included.
+    """
+    if not _WIDGET_ID.fullmatch(item_id or ""):
+        return "pending"
+    return _widget_run("-Resolve", "-Id", item_id)[0]
 
 
-def _widget_run(*args: str) -> str:
+# "needs-you: blocker <id> recorded for ..." / "needs-you: blocker <id> for '<name>' already open, refreshed"
+_WIDGET_FILED = re.compile(r"needs-you: \w+ ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) (?:recorded|for )")
+_WIDGET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _widget_run(*args: str) -> tuple[str, str]:
     script = Path(os.environ.get(NOTICE_SCRIPT_ENV) or Path.home() / ".claude" / "scripts" / "needs-you.ps1")
     if not _widget_supported() or not script.is_file():
-        return "off"
+        return "off", ""
     cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
            "-Name", os.environ.get(NOTICE_NAME_ENV) or DEFAULT_NOTICE_NAME, *args]
     try:
         done = subprocess.run(cmd, capture_output=True, timeout=45, stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError):
-        return "pending"
-    return "sent" if done.returncode == 0 else "pending"
+        return "pending", ""
+    out = done.stdout if isinstance(getattr(done, "stdout", None), (bytes, str)) else ""
+    out = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+    return ("sent" if done.returncode == 0 else "pending"), out
 
 
 def send_mail_notice(subject: str, body: str, kind: str) -> str:
@@ -2439,7 +2455,7 @@ def _notice_record(notices: dict, email: str, note: dict) -> dict | None:
     if rec is not None and rec.get("clearedAt"):
         if now - float(rec.get("ts") or 0) < _NOTICE_QUIET_S:
             rec.pop("clearedAt")  # the same trouble is back within a day: the mail is not sent again
-            if rec.pop("resolved", None) == "sent" and rec.get("widget") == "sent":
+            if rec.pop("resolved", None) is not None and rec.get("widget") == "sent":
                 rec["widget"] = "again"  # but its badge was taken off the widget: put it back
         else:
             rec = None
@@ -2463,8 +2479,11 @@ def _deliver(rec: dict, email: str, num: str) -> str:
     did = []
     if rec.get("widget") not in ("sent", "off"):
         # "again": the same failure back within a day of being resolved; the retry window is its first day.
-        rec["widget"] = send_widget_notice(rec["kind"], f"{_WIDGET_REASON[rec['kind']]}: {_credit_user(email)}",
-                                           rec["line"])
+        answer = send_widget_notice(rec["kind"], f"{_WIDGET_REASON[rec['kind']]}: {_credit_user(email)}",
+                                    rec["line"])
+        rec["widget"], _, item = str(answer).partition(" ")
+        if item:
+            rec["widgetId"] = item  # what a later -Resolve names
         did.append(f"widget {rec['widget']}")
     if rec.get("mail") not in ("sent", "refused"):
         body = f"{rec['line']}\n\nAccount #{num}. Sent by aswap console claim-due."
@@ -2488,16 +2507,17 @@ def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dic
     now = time.time()
     live = {f"{email}|{note['key']}" for note in notes}
     mine = [n for n in notices if n.startswith(f"{email}|fail:") and n not in live]
-    for name in mine:
+    for name in mine if clean else ():
         rec = notices[name]
         if "widget" not in rec and "mail" not in rec:
-            # Counted but never told, and this run did not fail that way: "runs in a row" starts
-            # over, so a proxy that fails three times, works, and fails three times is never told.
+            # Counted but never told: a clean run starts "runs in a row" over, so a proxy that
+            # fails three times, works, and fails three times is never told. (Only a clean run:
+            # a failure whose words change from run to run is still one that goes on.)
             del notices[name]
-        elif clean and not rec.get("clearedAt"):
+            continue
+        if not rec.get("clearedAt"):
             rec["clearedAt"] = bs._now_iso()
-    if clean:
-        _resolve_blocker(notices)
+        _resolve_blocker(rec)
     # Old records go, but never one whose notice this run still names: it would be sent again.
     for name in [n for n, r in notices.items() if n.startswith(f"{email}|") and n not in live
                  and now - float(r.get("ts") or 0) > _NOTICE_KEEP_S]:
@@ -2511,21 +2531,21 @@ def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dic
         _claims_save(sw.backup_dir, claims)
 
 
-def _resolve_blocker(notices: dict) -> None:
-    """Take the "Credit claim failed" badge off the widget once its failures are over.
+def _resolve_blocker(rec: dict) -> None:
+    """Take a failure's own "Credit claim failed" badge off the widget, now that it is over.
 
-    The widget clears by session name, not by notice, so it is done only
-    when no account has a failure still showing; then once, and noted on
-    each record it was for (``resolved``), whatever the widget answered.
+    Once, by the id the widget gave when it was filed, and noted on the
+    record (``resolved``) whatever the widget answered. A badge with no
+    known id is left: clearing by session name would take other notices
+    with it.
     """
-    fails = [r for n, r in notices.items() if "|fail:" in n and r.get("widget") in ("sent", "again")]
-    owed = [r for r in fails if r.get("clearedAt") and "resolved" not in r]
-    if not owed or any(not r.get("clearedAt") for r in fails):
+    if "resolved" in rec or rec.get("widget") not in ("sent", "again"):
         return
-    answer = resolve_widget_notice()
-    for rec in owed:
-        rec["resolved"] = answer
-    print(dimmed(f"     notice: the failure is over, widget blocker resolve {answer}"))
+    if not rec.get("widgetId"):
+        rec["resolved"] = "no id"
+        return
+    rec["resolved"] = resolve_widget_notice(rec["widgetId"])
+    print(dimmed(f"     notice: the failure is over, widget blocker {rec['widgetId']} resolve {rec['resolved']}"))
 
 
 def _claim_finish(sw, num: str, email: str, claims: dict, args, ctx: dict) -> str:

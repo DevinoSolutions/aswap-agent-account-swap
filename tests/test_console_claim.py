@@ -79,17 +79,20 @@ def _no_real_notices(monkeypatch):
 
     def widget(kind, reason, details):
         NOTICES.append(("widget", kind, reason, details))
+        if MAIL["widget"] == "sent" and MAIL.get("ids", True):
+            return f"sent wid-{len(_sent('widget'))}"
         return MAIL["widget"]
 
     def mail(subject, body, kind):
         NOTICES.append(("mail", kind, subject, body))
         return MAIL["answer"]
 
-    def resolve():
-        NOTICES.append(("resolve", "", "", ""))
+    def resolve(item_id):
+        NOTICES.append(("resolve", item_id, "", ""))
         return MAIL.get("resolve", "sent")
 
     MAIL.pop("resolve", None)
+    MAIL.pop("ids", None)
     monkeypatch.setattr(cs, "resolve_widget_notice", resolve)
     monkeypatch.setattr(cs, "send_widget_notice", widget)
     monkeypatch.setattr(cs, "send_mail_notice", mail)
@@ -1834,19 +1837,19 @@ class TestRenewalEdges:
         w.run()
         assert w.created == [("cool@x.com", API_ORG, "orf-cool")] and "cycle" not in w.claims()["cool@x.com"]
 
-
 class TestFlappingAndResolve:
     NO_ORG = TestFailureNotices.NO_ORG
 
+    @staticmethod
+    def _boom(kind=RuntimeError, text="flap"):
+        def raiser(*a, **k):
+            raise kind(text)
+        return raiser
+
     def test_a_clean_run_resets_the_count_so_a_flapping_proxy_is_never_told(self, tmp_path, monkeypatch):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
-        real = cs._pick_link_org
-
-        def boom(*a, **k):
-            raise RuntimeError("flap")
-
+        monkeypatch.setattr(cs, "_pick_link_org", self._boom())
         for _ in range(4):  # unexpected failures are told on their third run in a row
-            monkeypatch.setattr(cs, "_pick_link_org", boom)
             for _ in range(2):
                 with pytest.raises(SystemExit):
                     w.run()
@@ -1858,7 +1861,6 @@ class TestFlappingAndResolve:
             with pytest.raises(SystemExit):
                 w.run()
         assert len(_sent("mail")) == 1
-        monkeypatch.setattr(cs, "_pick_link_org", real)
 
     def test_a_flapping_push_six_run_count_starts_over_after_a_good_run(self, tmp_path, monkeypatch):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, proxy=(503, {"error": "store trouble"}))
@@ -1874,21 +1876,15 @@ class TestFlappingAndResolve:
             w.run()
         assert [n for n in NOTICES if n[1] == "failure"] == []
 
-    def test_a_different_failure_starts_its_own_count(self, tmp_path, monkeypatch):
+    def test_a_failure_that_goes_on_under_changing_words_is_still_told(self, tmp_path, monkeypatch):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
-
-        def boom(kind):
-            def raiser(*a, **k):
-                raise kind("x")
-            return raiser
-
-        for kind in (RuntimeError, KeyError, RuntimeError, KeyError, RuntimeError, KeyError):
-            monkeypatch.setattr(cs, "_pick_link_org", boom(kind))
+        for n in range(6):  # never a clean run: each kind reaches its third run
+            monkeypatch.setattr(cs, "_pick_link_org", self._boom(RuntimeError if n % 2 == 0 else KeyError))
             with pytest.raises(SystemExit):
                 w.run()
-        assert NOTICES == []
+        assert len(_sent("mail")) == 2
 
-    def test_a_cleared_failure_resolves_the_widget_blocker_once_and_notes_it(self, tmp_path, monkeypatch, capsys):
+    def test_a_cleared_failure_resolves_its_own_widget_blocker_once_and_notes_it(self, tmp_path, monkeypatch, capsys):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
         with pytest.raises(SystemExit):
             w.run()
@@ -1897,10 +1893,10 @@ class TestFlappingAndResolve:
         w.run()
         w.run()
         w.run()
-        assert [n[0] for n in NOTICES] == ["widget", "mail", "resolve"]
+        assert [n[:2] for n in NOTICES] == [("widget", "failure"), ("mail", "failure"), ("resolve", "wid-1")]
         (rec,) = w.claims()[cs.NOTICES_KEY].values()
-        assert rec["resolved"] == "sent" and rec["clearedAt"]
-        assert capsys.readouterr().out.count("widget blocker resolve sent") == 1
+        assert (rec["resolved"], rec["widgetId"]) == ("sent", "wid-1") and rec["clearedAt"]
+        assert capsys.readouterr().out.count("widget blocker wid-1 resolve sent") == 1
 
     def test_a_resolve_the_widget_did_not_take_is_still_done_once(self, tmp_path, monkeypatch):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
@@ -1913,31 +1909,39 @@ class TestFlappingAndResolve:
         assert len(_sent("resolve")) == 1
         assert next(iter(w.claims()[cs.NOTICES_KEY].values()))["resolved"] == "pending"
 
-    def test_nothing_is_resolved_when_no_blocker_was_filed(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("widget", ["off", "pending"])
+    def test_nothing_is_resolved_when_no_blocker_was_filed(self, tmp_path, monkeypatch, widget):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
-        MAIL["widget"] = "off"
+        MAIL["widget"] = widget
         with pytest.raises(SystemExit):
             w.run()
         w.states["cool@x.com"] = NO_PLAN
         w.run()
         assert _sent("resolve") == []
-        w2 = _World(tmp_path / "b", monkeypatch, {"fine@x.com": NO_PLAN}) if (tmp_path / "b").mkdir() is None else None
-        w2.run()
-        assert _sent("resolve") == []
 
-    def test_one_accounts_blocker_is_not_resolved_while_anothers_failure_still_shows(self, tmp_path, monkeypatch):
-        w = _World(tmp_path, monkeypatch, {"a@x.com": self.NO_ORG, "b@x.com": self.NO_ORG})
+    def test_a_blocker_with_no_known_id_is_never_cleared_by_session_name(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
+        MAIL["ids"] = False  # the widget filed it but named no id
         with pytest.raises(SystemExit):
             w.run()
-        w.states["a@x.com"] = NO_PLAN  # a is fine again, b still fails
-        with pytest.raises(SystemExit):
-            w.run()
+        w.states["cool@x.com"] = NO_PLAN
+        w.run()
+        w.run()
         assert _sent("resolve") == []
+        assert next(iter(w.claims()[cs.NOTICES_KEY].values()))["resolved"] == "no id"
+
+    def test_a_cleared_failure_leaves_every_other_notice_in_the_widget_alone(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"a@x.com": self.NO_ORG, "b@x.com": self.NO_ORG, "c@x.com": ELIGIBLE})
+        with pytest.raises(SystemExit):
+            w.run()  # a and b fail (wid-1, wid-2); c is claimed (wid-3, an attention notice)
+        w.states["a@x.com"] = NO_PLAN  # a is fine again; b still fails
+        with pytest.raises(SystemExit):
+            w.run()
+        assert [n[1] for n in _sent("resolve")] == ["wid-1"]  # at once, and only a's own
         w.states["b@x.com"] = NO_PLAN
         w.run()
         w.run()
-        assert len(_sent("resolve")) == 1
-        assert {r["resolved"] for r in w.claims()[cs.NOTICES_KEY].values()} == {"sent"}
+        assert [n[1] for n in _sent("resolve")] == ["wid-1", "wid-2"]
 
     def test_a_failure_back_within_a_day_of_being_resolved_gets_its_badge_back_but_no_second_mail(
             self, tmp_path, monkeypatch):
@@ -1954,21 +1958,41 @@ class TestFlappingAndResolve:
         assert [n[0] for n in NOTICES] == ["widget", "mail", "resolve", "widget"]
         w.states["cool@x.com"] = NO_PLAN
         w.run()
-        assert [n[0] for n in NOTICES][-1] == "resolve" and len(_sent("resolve")) == 2
+        assert [n[:2] for n in NOTICES][-1] == ("resolve", "wid-2") and len(_sent("resolve")) == 2
 
     def test_a_dry_run_and_no_notify_resolve_nothing(self, tmp_path, monkeypatch):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
         with pytest.raises(SystemExit):
             w.run()
+        before = (tmp_path / cs.CLAIMS_FILE).read_bytes()
         w.states["cool@x.com"] = NO_PLAN
         w.run(yes=False)
         w.run(no_notify=True)
-        assert _sent("resolve") == []
+        assert _sent("resolve") == [] and (tmp_path / cs.CLAIMS_FILE).read_bytes() == before
 
-    def test_the_resolve_command_is_the_owners_line(self, tmp_path, monkeypatch):
+    def test_the_widget_id_is_read_from_what_the_script_prints(self, tmp_path, monkeypatch):
         script, calls = TestSenders()._script(tmp_path, monkeypatch)
-        assert REAL_RESOLVE() == "sent"
+
+        def run(out):
+            def fake(cmd, **kw):
+                calls.append((cmd, kw))
+                return SimpleNamespace(returncode=0, stdout=out)
+            monkeypatch.setattr(cs.subprocess, "run", fake)
+
+        run(b"needs-you: blocker b-7f3a recorded for 'openrouterfree-misc' (shows in the magent widget)\r\n")
+        assert REAL_WIDGET("failure", "r", "d") == "sent b-7f3a"
+        run("needs-you: blocker b-7f3a for 'openrouterfree-misc' already open, refreshed\n")
+        assert REAL_WIDGET("failure", "r", "d") == "sent b-7f3a"
+        run(b"needs-you: alerted for 'openrouterfree-misc'\n")
+        assert REAL_WIDGET("failure", "r", "d") == "sent"
+
+    def test_the_resolve_command_always_names_one_item(self, tmp_path, monkeypatch):
+        script, calls = TestSenders()._script(tmp_path, monkeypatch)
+        assert REAL_RESOLVE("b-7f3a") == "sent"
         assert calls[0][0] == ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                               "-Name", "openrouterfree-misc", "-Resolve"]
+                               "-Name", "openrouterfree-misc", "-Resolve", "-Id", "b-7f3a"]
+        for bad in ("", "two words", "-Force", "x" * 80):
+            assert REAL_RESOLVE(bad) == "pending"
+        assert len(calls) == 1
         monkeypatch.setattr(cs, "_widget_supported", lambda: False)
-        assert REAL_RESOLVE() == "off"
+        assert REAL_RESOLVE("b-7f3a") == "off"
