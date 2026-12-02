@@ -892,13 +892,29 @@ class TestReviewFindings:
         w.run()
         assert w.linked == [("cool@x.com", API_ORG)] and not (tmp_path / cs._CLAIM_LOCK).exists()
 
-    def test_a_lock_left_by_a_killed_run_expires(self, tmp_path):
+    def test_a_lock_left_by_a_killed_run_expires(self, tmp_path, monkeypatch):
         import os
 
         lock = tmp_path / cs._CLAIM_LOCK
-        lock.write_text("1")
+        lock.write_text("999999")
         old = lock.stat().st_mtime - cs._CLAIM_LOCK_STALE_S - 60
         os.utime(lock, (old, old))
+        monkeypatch.setattr(cs, "_pid_alive", lambda pid: False)
+        with cs._claim_lock(tmp_path):
+            pass
+
+    def test_a_lock_whose_run_is_still_alive_is_kept_past_the_hour(self, tmp_path, monkeypatch):
+        import os
+
+        lock = tmp_path / cs._CLAIM_LOCK
+        lock.write_text(str(os.getpid()))
+        old = lock.stat().st_mtime - cs._CLAIM_LOCK_STALE_S - 60
+        os.utime(lock, (old, old))
+        assert cs._pid_alive(os.getpid()) and not cs._pid_alive(0)
+        with pytest.raises(cs.ConsoleError, match="another aswap console claim-due"), cs._claim_lock(tmp_path):
+            pass
+        older = lock.stat().st_mtime - cs._CLAIM_LOCK_DEAD_S  # a reused process id cannot hold it for ever
+        os.utime(lock, (older, older))
         with cs._claim_lock(tmp_path):
             pass
 
@@ -1688,3 +1704,80 @@ class TestRenewalByTheNextDate:
         w.states["cool@x.com"] = _linked(last="2026-12-07T17:40:00Z", nxt="2027-02-06T17:40:00Z")
         w.run()
         assert len(w.created) == 1
+
+
+class TestRenewalEdges:
+    """From the second review: renewals read late, or from one sign only."""
+
+    def test_a_renewal_whose_key_is_made_a_month_late_does_not_shift_the_months_after(self, tmp_path, monkeypatch):
+        w = TestRenewal()._claimed(tmp_path, monkeypatch)
+        _at(monkeypatch, "2027-01-06T18:00:00")
+        w.states["cool@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.grants = (GRANT,)  # January's credit never shows before the PC goes off
+        w.run()
+        assert w.claims()["cool@x.com"]["cycle"] == "20270106" and len(w.created) == 1
+        # Back in February: February's credit is there, its period start already moved on.
+        _at(monkeypatch, "2027-02-06T18:00:00")
+        february = cs.CreditGrant(name="API credit (Ultra)", remaining_usd=200.0, granted_usd=200.0,
+                                  expires_at="2027-03-06T17:40:00Z", granted_at="2027-02-06T17:41:00Z", kind="promo")
+        w.states["cool@x.com"] = _linked(last="2027-02-06T17:40:00Z", nxt="2027-03-06T17:40:00Z")
+        w.grants, w.next_key = (february,), FAKE_KEY_2
+        w.run()  # the waiting cycle takes the credit that is there
+        w.run()  # and the period start, now a month on, is not read as yet another credit
+        w.run()
+        claim = w.claims()["cool@x.com"]
+        assert len(w.created) == 2 and claim["keySha8"] == FP8_2 and claim["pushed"] is True
+        assert claim["expiresAt"] == "2027-03-06T17:40:00Z" and len(claim["history"]) == 1
+        # March is a renewal again, with its own key.
+        _at(monkeypatch, "2027-03-06T18:00:00")
+        march = cs.CreditGrant(name="API credit (Ultra)", remaining_usd=200.0, granted_usd=200.0,
+                               expires_at="2027-04-06T17:40:00Z", granted_at="2027-03-06T17:41:00Z", kind="promo")
+        w.states["cool@x.com"] = _linked(last="2027-03-06T17:40:00Z", nxt="2027-04-06T17:40:00Z")
+        w.grants, w.next_key = (february, march), "sk-fake-not-a-real-key-MARC"
+        w.run()
+        assert w.created[-1] == ("cool@x.com", API_ORG, "orf-cool-20270306") and len(w.created) == 3
+
+    def test_the_first_renewal_is_found_with_no_run_between_the_claim_and_it(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run()  # linked, key made; the fake link names the next credit: 2027-01-06
+        claim = w.claims()["cool@x.com"]
+        assert "lastGrantAt" not in claim and claim["nextGrantAt"] == "2027-01-06T17:40:00Z"
+        _at(monkeypatch, "2027-01-10T12:00:00")
+        w.states["cool@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.grants, w.next_key = (GRANT, GRANT_2), FAKE_KEY_2
+        w.run()
+        assert w.created[-1] == ("cool@x.com", API_ORG, "orf-cool-20270106") and len(w.created) == 2
+
+    def test_an_account_adopted_between_the_two_signs_gets_no_second_key_for_its_credit(
+            self, tmp_path, monkeypatch):
+        _at(monkeypatch, "2027-01-06T18:00:00")
+        # The period start has moved on; the next date still names the one just passed.
+        w = _World(tmp_path, monkeypatch, {"done@x.com": _linked(last="2027-01-06T17:40:00Z",
+                                                                 nxt="2027-01-06T17:40:00Z")},
+                   grants=(GRANT, GRANT_2))
+        w.run()
+        assert w.claims()["done@x.com"]["nextGrantAt"] is None
+        w.states["done@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.run()
+        w.run()
+        assert w.created == []
+
+    def test_a_first_key_made_for_the_grant_of_the_awaited_date_is_not_renewed_by_that_date(
+            self, tmp_path, monkeypatch):
+        # Linked with no credit yet; the first one comes on the date claude.ai named.
+        first = cs.CreditGrant(name="API credit (Ultra)", remaining_usd=200.0, granted_usd=200.0,
+                               expires_at="2027-02-06T17:40:00Z", granted_at="2027-01-06T17:41:00Z", kind="promo")
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, grants=())
+        w.run()
+        _at(monkeypatch, "2026-12-09T12:00:00")
+        w.run()
+        assert w.created == [] and w.claims()["cool@x.com"]["nextGrantAt"] == "2027-01-06T17:40:00Z"
+        cs._claims_save(tmp_path, {**w.claims(), "cool@x.com": {**w.claims()["cool@x.com"],
+                                                               "linkedAt": "2027-01-05T00:00:00Z"}})
+        _at(monkeypatch, "2027-01-06T18:00:00")
+        w.states["cool@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.grants = (first,)
+        w.run()
+        w.run()
+        w.run()
+        assert w.created == [("cool@x.com", API_ORG, "orf-cool")] and "cycle" not in w.claims()["cool@x.com"]

@@ -1800,6 +1800,52 @@ _CLAIM_LOCK = "console_claims.lock"
 # Under the hour between two scheduled runs: the task kills a run at 55 minutes without
 # letting it remove its lock, and the next run must not be refused for that.
 _CLAIM_LOCK_STALE_S = 57 * 60.0
+# A lock whose run is still alive is kept this long (a run by hand may outlast the hour);
+# past it the process id must be another program's, reusing the number.
+_CLAIM_LOCK_DEAD_S = 6 * 3600.0
+
+
+def _pid_alive(pid: int) -> bool:
+    """A process with this id is running. (Never ``os.kill(pid, 0)`` on Windows: it ends the process.)"""
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True  # it exists, and is not ours to signal
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # access denied: it exists
+    try:
+        code = wintypes.DWORD()
+        return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _lock_is_stale(path: Path) -> bool:
+    age = time.time() - path.stat().st_mtime
+    if age <= _CLAIM_LOCK_STALE_S:
+        return False
+    if age > _CLAIM_LOCK_DEAD_S:
+        return True
+    try:
+        pid = int(path.read_text(encoding="ascii").strip() or 0)
+    except (OSError, ValueError):
+        return True
+    return not _pid_alive(pid)
 
 
 @contextlib.contextmanager
@@ -1807,7 +1853,7 @@ def _claim_lock(root: Path):
     """One ``claim-due --yes`` at a time: two would each see "no key yet" and make one."""
     path = Path(root) / _CLAIM_LOCK
     with contextlib.suppress(OSError):
-        if time.time() - path.stat().st_mtime > _CLAIM_LOCK_STALE_S:
+        if _lock_is_stale(path):
             path.unlink()  # left by a run that was killed
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
@@ -2187,18 +2233,26 @@ def _new_grant(claim: dict, state: CreditLink) -> datetime | None:
     either order, so a date counts as another credit only when it is weeks
     past the renewal already under way.
     """
-    if "lastGrantAt" not in claim or not _cycle_done(claim, False):
+    if not _cycle_done(claim, False):
         return None
     new, old = _ts(state.last_grant_at), _ts(claim.get("lastGrantAt"))
+    # The renewal under way, by its date and by the grant its key was really made for: a cycle
+    # whose key was made late is for a later grant than its date says.
     current = _ts(claim.get("cycleDueAt"))
+    if current is not None and (_ts(claim.get("grantedAt")) or current) > current:
+        current = _ts(claim.get("grantedAt"))
 
     def later(when: datetime) -> bool:
         return current is None or when - current > _CYCLE_APART
 
-    if new is not None and (old is None or new > old) and later(new):
+    # Without a noted last grant the period start says nothing (it may be the present key's own).
+    if "lastGrantAt" in claim and new is not None and (old is None or new > old) and later(new):
         return new
     due, nxt = _ts(claim.get("nextGrantAt")), _ts(state.next_grant_at)
-    if due is not None and nxt is not None and due <= _now() and nxt > due and later(due):
+    # A date the present key's own grant came on (or after) was that grant's, not a new one's.
+    granted = _ts(claim.get("grantedAt"))
+    own = granted is not None and due is not None and granted > due - timedelta(days=2)
+    if due is not None and nxt is not None and due <= _now() and nxt > due and later(due) and not own:
         return due
     return None
 
@@ -2470,7 +2524,10 @@ def _claim_linked(sw, num: str, email: str, state: CreditLink, args, claims: dic
             claims[email] = {"number": num, "adopted": True, "consoleOrgId": state.console_org_id,
                              "consoleOrgName": state.console_org_name, "linkedAt": state.linked_at,
                              "monthlyCreditUsd": state.monthly_credit_usd,
-                             "lastGrantAt": state.last_grant_at or "", "nextGrantAt": state.next_grant_at}
+                             "lastGrantAt": state.last_grant_at or "",
+                             # A date already passed belongs to the credit its present key serves.
+                             "nextGrantAt": state.next_grant_at
+                             if (_ts(state.next_grant_at) or _now()) > _now() else None}
             _claims_save(sw.backup_dir, claims)
         return f"skipped: already {_credit_text(state, None)}"
     fresh = {}
