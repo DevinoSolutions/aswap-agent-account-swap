@@ -1172,7 +1172,7 @@ class UsageStore:
                     logging.getLogger("claude-swap").info(
                         "↻ Account %s (%s): %s", num, row.get("email"),
                         ", ".join(f"{k} {a:.0f}% -> {b:.0f}%" for k, a, b in drop)
-                        + " within the same week: a limit reset was used",
+                        + " within the same week: a limit reset was used, or the plan changed",
                     )
                 row["lastGood"] = rec.usage
                 row["fetchedAt"] = now

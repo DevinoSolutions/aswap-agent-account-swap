@@ -10,7 +10,17 @@ from datetime import datetime, timezone
 from claude_swap import billing_session as bs
 from claude_swap import token_push as tp
 from claude_swap import weekly_anchor as wa
-from claude_swap.billing import billing_text, has_no_plan, held_resets, held_resets_text, limit_resets_text, live_resets_used, resets_used_text
+from claude_swap.billing import (
+    billing_text,
+    has_no_plan,
+    held_resets,
+    held_resets_text,
+    limit_resets_text,
+    live_resets_used,
+    resets_overview,
+    resets_overview_lines,
+    resets_used_text,
+)
 from claude_swap.printer import accent, dimmed, error, muted
 
 
@@ -684,7 +694,8 @@ def reset_command(argv: list[str]) -> None:
         description="Use one of an account's claude.ai limit resets (Settings > Usage, "
                     "\"Reset for free\"). Without a kind, list them.",
     )
-    parser.add_argument("account", metavar="NUM|EMAIL")
+    parser.add_argument("account", nargs="?", metavar="NUM|EMAIL",
+                        help="omit to list every account's resets from what aswap remembers (no network)")
     parser.add_argument(
         "kind", nargs="?", metavar="7d|MODEL",
         help="7d: the full reset (5-hour and weekly limits, per-model ones too); "
@@ -696,6 +707,9 @@ def reset_command(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     try:
         sw = _switcher(args.debug)
+        if not args.account:
+            _resets_all(sw, args.json)
+            return
         num, email, org = sw.resolve_account(args.account)
         session = sw._sessions.get((email, org or ""))
         if not session or not session.get("sessionKey"):
@@ -757,6 +771,33 @@ def reset_command(argv: list[str]) -> None:
             error(f"Error: {e}")
             sys.exit(1)
         raise
+
+
+def _resets_all(sw, as_json: bool) -> None:
+    """Every account's 7d and Fable resets (left, and spent with when and how),
+    lapsed and removed ones too, from stored data only."""
+    info = sw._build_accounts_info()
+    billing = sw._billing_views(info)
+    anchors = sw._anchors.rows()
+    identities = {str(i[0]): (i[1], i[3] or "") for i in info}
+    records = sw._billing.records(identities)
+    rows, present = [], set()
+    for num, email, _on, org, _a, _c, _al in info:
+        key = f"{email}|{org or ''}"
+        present.add(key)
+        view = billing.get(str(num))
+        rows.append((num, email, billing_text(view), resets_overview(view, anchors.get(key), records.get(str(num)))))
+    for key, row in anchors.items():
+        if key not in present and (row.get("resetsHeld") or row.get("resetsUsed")):
+            rows.append((row.get("lastSlot"), row["email"], "removed from aswap", resets_overview(None, row)))
+    if as_json:
+        print(json.dumps(
+            [{"number": n, "email": e, "plan": p, **ov} for n, e, p, ov in rows], indent=2))
+        return
+    for num, email, _plan, ov in rows:
+        print(f"  {num}: {email}")
+        for line in resets_overview_lines(ov):
+            print(f"     {line}")
 
 
 def _print_resets(

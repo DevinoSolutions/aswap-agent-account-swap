@@ -547,3 +547,75 @@ class TestTierUsage:
         store.observe(ID, "2026-12-02T05:00:00+00:00", slot=2, tier=X20, pct=95.0)
         store.observe(ID, "2026-12-02T05:00:00+00:00", slot=2, tier=X20)
         assert store.get(ID)["tiers"][wa.normalize_tier(X20)]["usage"]["pct"] == 95.0
+
+
+class TestFellInWindow:
+    """A weekly % that falls inside one window is a limit reset or a plan
+    change (each plan has its own count); the tier must be confirmed first."""
+
+    def _store(self, tmp_path):
+        store = wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt("2026-12-01T12:00:00").timestamp()))
+        store.observe(ID, "2026-12-03T23:59:59+00:00", slot=18, tier=X5, pct=94.0)
+        return store
+
+    def test_a_lower_reading_of_the_same_window_counts_as_a_fall(self, tmp_path):
+        row = self._store(tmp_path).get(ID)
+        assert wa.fell_in_window(row, X5, "2026-12-04T00:00:00+00:00", 1.0) is True
+
+    def test_rounding_wobble_a_rise_and_a_new_window_do_not(self, tmp_path):
+        row = self._store(tmp_path).get(ID)
+        assert wa.fell_in_window(row, X5, "2026-12-03T23:59:59+00:00", 92.0) is False
+        assert wa.fell_in_window(row, X5, "2026-12-03T23:59:59+00:00", 97.0) is False
+        assert wa.fell_in_window(row, X5, "2026-12-10T23:59:59+00:00", 1.0) is False
+
+    def test_another_tier_or_no_memory_is_not_a_fall(self, tmp_path):
+        row = self._store(tmp_path).get(ID)
+        assert wa.fell_in_window(row, X20, "2026-12-03T23:59:59+00:00", 1.0) is False
+        assert wa.fell_in_window(None, X5, "2026-12-03T23:59:59+00:00", 1.0) is False
+
+
+class TestDetectedResetTime:
+    """A reset spent on claude.ai (not via ``aswap reset``) has no exact time
+    from the billing read; the usage fall that preceded it supplies one."""
+
+    SPENT = [{"id": "g", "name": "Weekly", "used": 1, "total": 1, "expiresAt": "2099-12-10T22:00:00+00:00"}]
+
+    def _store(self, tmp_path, now="2026-12-01T00:30:25"):
+        return wa.WeeklyAnchorStore(tmp_path, clock=FakeClock(_dt(now).timestamp()))
+
+    def test_spend_seen_after_the_fall_takes_its_time(self, tmp_path):
+        store = self._store(tmp_path)
+        store.note_reset_drop(ID, "2026-12-01T00:30:23+00:00")
+        store.note_resets_used(ID, self.SPENT)
+        [r] = store.get(ID)["resetsUsed"]
+        assert r["usedAt"] == "2026-12-01T00:30:23+00:00" and r["via"] == "detected"
+
+    def test_fall_seen_after_the_spend_fills_it_in(self, tmp_path):
+        store = self._store(tmp_path)
+        store.note_resets_used(ID, self.SPENT)
+        store.note_reset_drop(ID, "2026-12-01T00:30:23+00:00")
+        [r] = store.get(ID)["resetsUsed"]
+        assert r["usedAt"] == "2026-12-01T00:30:23+00:00" and r["via"] == "detected"
+
+    def test_an_old_fall_is_not_blamed_for_a_later_spend(self, tmp_path):
+        store = self._store(tmp_path, now="2026-12-03T00:30:00")
+        store.note_reset_drop(ID, "2026-12-01T00:30:23+00:00")
+        store.note_resets_used(ID, self.SPENT)
+        [r] = store.get(ID)["resetsUsed"]
+        assert "usedAt" not in r
+
+    def test_one_fall_dates_one_spend_and_an_exact_time_wins(self, tmp_path):
+        store = self._store(tmp_path)
+        store.note_reset_drop(ID, "2026-12-01T00:30:23+00:00")
+        store.note_resets_used(ID, self.SPENT, via="aswap reset", used_at="2026-12-01T00:30:20+00:00")
+        [r] = store.get(ID)["resetsUsed"]
+        assert r["usedAt"] == "2026-12-01T00:30:20+00:00" and r["via"] == "aswap reset"
+        other = [dict(self.SPENT[0], id="h", name="Fable")]
+        store.note_resets_used(ID, other)  # the fall was already used up
+        assert "usedAt" not in [x for x in store.get(ID)["resetsUsed"] if x["id"] == "h"][0]
+
+    def test_falls_merge_between_machines(self):
+        mine = {"email": "x", "tiers": {}, "resetDrops": [{"at": "2026-12-01T00:30:23+00:00"}]}
+        theirs = {"email": "x", "tiers": {}, "resetDrops": [{"at": "2026-12-01T00:30:23+00:00"}, {"at": "2026-12-02T01:00:00+00:00"}]}
+        merged = wa._merge_row(mine, theirs)
+        assert [d["at"] for d in merged["resetDrops"]] == ["2026-12-01T00:30:23+00:00", "2026-12-02T01:00:00+00:00"]

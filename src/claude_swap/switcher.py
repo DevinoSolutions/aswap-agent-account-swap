@@ -69,13 +69,17 @@ from claude_swap.billing import (
     billing_view,
     has_no_plan,
     held_resets,
+    held_resets_text,
     limit_resets_text,
     looks_lapsed,
+    resets_used_text,
 )
 from claude_swap.billing_session import SessionStore, session_usable
 from claude_swap import cvp as cvp_mod
 from claude_swap.weekly_anchor import (
     WeeklyAnchorStore,
+    fell_in_window,
+    normalize_tier,
     off_schedule,
     period_start,
     weekly_text,
@@ -358,6 +362,7 @@ def _usage_entry_lines(
     weekly: str | None = None,
     resets: str | None = None,
     no_plan: bool = False,
+    resets_used: str | None = None,
 ) -> list[str]:
     """Styled usage lines (sans indent) for one account's entry.
 
@@ -372,7 +377,9 @@ def _usage_entry_lines(
     """
     extras = [
         (label, text)
-        for label, text in (("Resets:", resets), ("Weekly:", weekly), ("Bills:", billing))
+        for label, text in (
+            ("Resets:", resets), ("Spent:", resets_used), ("Weekly:", weekly), ("Bills:", billing)
+        )
         if text
     ]
     if no_plan:
@@ -2701,18 +2708,42 @@ class ClaudeAccountSwitcher:
             return
         email, org_uuid = identity
         tier = self._slot_tier(str(num), email, org_uuid)
-        if off_schedule(self._anchors.get(identity), tier, resets_at) and not self._billing.confirm_tier(identity):
-            # Each tier keeps its own weekly schedule, so a reset off it
-            # usually means the plan changed (5x <-> 20x). Hold the reading
-            # until the profile is re-read rather than file it under the old tier.
-            self._logger.debug("Account %s (%s): weekly reset off schedule; re-checking tier", num, email)
+        row = self._anchors.get(identity)
+        pct = window.get("pct")
+        off = off_schedule(row, tier, resets_at)
+        fell = fell_in_window(row, tier, resets_at, pct)
+        if (off or fell) and not self._billing.confirm_tier(identity):
+            # Each tier keeps its own weekly schedule and its own count, so a
+            # reset off the schedule, or a % that falls inside its window
+            # (2026-12-01: 94% -> 1% at a 5x -> 20x upgrade), usually means the
+            # plan changed. Hold the reading until the profile is re-read
+            # rather than file it under the old tier.
+            self._logger.debug(
+                "Account %s (%s): weekly %s; re-checking tier", num, email,
+                "reset off schedule" if off else "usage fell inside its window",
+            )
             return
+        if fell and normalize_tier(tier) == normalize_tier((row or {}).get("tier")):
+            # Same plan after the profile was re-read: only a limit reset does
+            # this. Its time is the best date for a spend made on claude.ai.
+            was = ((row.get("tiers") or {}).get(row.get("tier")) or {}).get("usage") or {}
+            from datetime import datetime, timezone
+
+            at = datetime.fromtimestamp(self._anchors.clock(), timezone.utc).isoformat()
+            try:
+                self._anchors.note_reset_drop(identity, at)
+            except Exception:
+                self._logger.debug("reset-drop note failed", exc_info=True)
+            self._logger.info(
+                "↻ Account %s (%s): 7d %.0f%% -> %.0f%% on the same plan: a limit reset was used",
+                num, email, was.get("pct") or 0.0, pct,
+            )
         self._anchors.observe(
             identity,
             resets_at,
             slot=int(num) if str(num).isdigit() else None,
             tier=tier,
-            pct=window.get("pct"),
+            pct=pct,
         )
 
     def _on_resubscribed(self, num: str, email: str, org: str) -> None:
@@ -7538,6 +7569,10 @@ class ClaudeAccountSwitcher:
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         billing = self._billing_views(accounts_info, entries)
         weekly = self._weekly_views(accounts_info)
+        try:
+            anchor_rows = self._anchors.rows()
+        except Exception:
+            anchor_rows = {}
 
         if json_output:
             return self._build_list_payload(
@@ -7583,9 +7618,16 @@ class ClaudeAccountSwitcher:
             print(f"  {slot}: {label} {muted(f'[{tag}]')}{markers}")
             bills = billing_text(billing.get(str(num)))
             week = weekly_text(weekly.get(str(num)))
-            resets = limit_resets_text(billing.get(str(num)))
-            no_plan = has_no_plan(billing.get(str(num)))
-            for line in _usage_entry_lines(entries[str(num)], bills, week, resets, no_plan):
+            view = billing.get(str(num))
+            resets = limit_resets_text(view)
+            anchor_row = anchor_rows.get(f"{email}|{org_uuid or ''}")
+            if not resets and has_no_plan(view):
+                # claude.ai stops listing them once the plan lapses: show the
+                # last paid reading, which is what a revival may get back.
+                resets = held_resets_text(anchor_row)
+            resets_used = resets_used_text(anchor_row)
+            no_plan = has_no_plan(view)
+            for line in _usage_entry_lines(entries[str(num)], bills, week, resets, no_plan, resets_used):
                 print(f"     {line}")
             if needs_login:
                 print(f"     {dimmed(self.needs_login_hint())}")

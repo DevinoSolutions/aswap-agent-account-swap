@@ -969,3 +969,42 @@ def test_inferred_held_resets_say_so():
                                       "expiresAt": "2099-12-10T22:00:00+00:00"}]}}
     text = billing.held_resets_text(row)
     assert text.startswith("7d ×1 until ") and "inferred: unused per aswap's usage history until the plan ended Nov 25" in text
+
+
+class TestResetsOverview:
+    """One view of every account's 7d and Fable resets, lapsed ones included."""
+
+    NOW = 1_800_000_000.0
+
+    def _held(self, **kw):
+        return {"resetsHeld": {"seenAt": "2026-11-30T12:00:00+00:00", "resets": [
+            {"id": "w", "name": "Weekly", "left": 1, "expiresAt": "2099-12-10T22:00:00+00:00"},
+            {"id": "f", "name": "Fable", "left": 1, "expiresAt": "2099-03-09T07:59:00+00:00"}]}, **kw}
+
+    def test_lapsed_account_shows_held_counts_for_both_kinds(self):
+        ov = billing.resets_overview(None, self._held(), None, self.NOW)
+        assert ov["state"] == "held" and ov["kinds"]["7d"][0] == 1 and ov["kinds"]["Fable"][0] == 1
+        text = "\n".join(billing.resets_overview_lines(ov, self.NOW))
+        assert "7d:" in text and "Fable:" in text and "held: last seen Nov 30 while paid" in text
+
+    def test_never_read_account_is_unknown_not_blank(self):
+        ov = billing.resets_overview(None, {}, None, self.NOW)
+        lines = billing.resets_overview_lines(ov, self.NOW)
+        assert [line.split(":")[0] for line in lines] == ["7d", "Fable"]
+        assert all("unknown" in line for line in lines)
+
+    def test_spent_reset_shows_its_detected_time_and_none_left(self):
+        row = self._held(resetsUsed=[{
+            "id": "w", "name": "Weekly", "used": 1, "expiresAt": "2099-12-10T22:00:00+00:00",
+            "usedAt": "2026-12-01T00:30:23+00:00", "via": "detected", "seenAt": "2026-12-01T00:30:25+00:00"}])
+        row["resetsHeld"]["resets"] = row["resetsHeld"]["resets"][1:]  # only Fable left
+        lines = billing.resets_overview_lines(billing.resets_overview(None, row, None, self.NOW), self.NOW)
+        seven = next(line for line in lines if line.startswith("7d:"))
+        assert "none left" in seven and "used " in seven and "(detected)" in seven and "by " not in seven
+        assert next(line for line in lines if line.startswith("Fable:")).count("used") == 0
+
+    def test_a_spend_without_a_time_says_by_day(self):
+        row = {"resetsUsed": [{"id": "w", "name": "Weekly", "used": 1, "expiresAt": "2099-12-10T22:00:00+00:00",
+                               "seenAt": "2026-11-30T12:00:00+00:00"}]}
+        ov = billing.resets_overview(None, row, None, self.NOW)
+        assert ov["used"]["7d"][0].startswith("by Nov 30")
