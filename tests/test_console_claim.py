@@ -7,6 +7,8 @@ string, and the tests check that none of them reaches the terminal.
 from __future__ import annotations
 
 import json
+import subprocess
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +19,13 @@ from claude_swap import console as cs
 CHAT_ORG = "chat-org-1"
 API_ORG = "api-org-1"
 FAKE_KEY = "sk-fake-not-a-real-key-TAIL"
+FAKE_KEY_2 = "sk-fake-not-a-real-key-NEXT"
 FAKE_ADMIN = "fake-admin-bearer"
+FP8 = cs.key_fingerprint(FAKE_KEY)
+# What the proxy's key store answers: "auto" stands for the fp8 of the key it was sent.
+PROXY_OK = {"created": True, "fp8": "auto", "usable": True, "why": "", "source": "store"}
+REAL_WIDGET, REAL_MAIL = cs.send_widget_notice, cs.send_mail_notice
+NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
 
 LINKED = {
     "status": "linked",
@@ -57,6 +65,33 @@ def _sw(tmp_path, accounts=(("7", "a@x.com", CHAT_ORG),)):
     by_num = {num: (num, email, org) for num, email, org in accounts}
     return SimpleNamespace(backup_dir=tmp_path, _sessions=sessions,
                            resolve_account=lambda a: by_num[str(a)])
+
+
+NOTICES: list = []  # every notice a test's run sent: (channel, kind, reason or subject, line)
+MAIL = {"answer": "sent", "widget": "sent"}
+
+
+@pytest.fixture(autouse=True)
+def _no_real_notices(monkeypatch):
+    """No test reaches the magent widget or the proxy: both senders are recorded fakes."""
+    NOTICES.clear()
+    MAIL.update(answer="sent", widget="sent")
+
+    def widget(kind, reason, details):
+        NOTICES.append(("widget", kind, reason, details))
+        return MAIL["widget"]
+
+    def mail(subject, body, kind):
+        NOTICES.append(("mail", kind, subject, body))
+        return MAIL["answer"]
+
+    monkeypatch.setattr(cs, "send_widget_notice", widget)
+    monkeypatch.setattr(cs, "send_mail_notice", mail)
+    # A fixed clock and plan read: no test depends on the day it runs or reaches claude.ai.
+    monkeypatch.setattr(cs, "_now", lambda: NOW)
+    monkeypatch.setattr(bs, "fetch_organizations",
+                        lambda key: [{"uuid": f"chat-{i}", "rate_limit_tier": "default_claude_max_20x"}
+                                     for i in range(1, 9)])
 
 
 @pytest.fixture(autouse=True)
@@ -246,7 +281,8 @@ class TestLinkGuard:
 
 
 class TestPushProxy:
-    ARGS = dict(label="cool", org="Own Org", expires_at="2027-01-06T17:40:00Z", grant_usd=200.0)
+    ARGS = dict(label="cool", org=API_ORG, expires_at="2027-01-06T17:40:00Z", grant_usd=200.0)
+    OK = {"created": True, "fp8": FP8, "usable": True, "why": ""}
 
     def test_no_admin_key_is_pending_and_sends_nothing(self, monkeypatch):
         seen: list = []
@@ -258,19 +294,60 @@ class TestPushProxy:
 
     def test_the_body_and_bearer_the_route_expects(self, monkeypatch):
         seen: list = []
-        _serve(monkeypatch, {"/api/admin/paid-keys": (201, {"ok": True})}, seen)
+        _serve(monkeypatch, {"/api/admin/paid-keys": (201, self.OK)}, seen)
         monkeypatch.delenv("ORF_ADMIN_KEY", raising=False)
         monkeypatch.setenv("PROD_ADMIN_API_KEY", FAKE_ADMIN)
-        assert cs.push_paid_key(FAKE_KEY, **self.ARGS)[0] == "pushed"
+        got = cs.push_paid_key(FAKE_KEY, **self.ARGS, credit_usd=187.5)
+        assert (got.result, got.usable) == ("pushed", True)
         (sent,) = seen
         assert sent["url"] == "https://proxyai.devino.ca/api/admin/paid-keys"
         assert sent["headers"]["Authorization"] == f"Bearer {FAKE_ADMIN}"
-        assert sent["body"] == {"key": FAKE_KEY, "label": "cool", "org": "Own Org",
-                                "expires_at": "2027-01-06T17:40:00Z", "grant_usd": 200.0}
+        assert sent["body"] == {"key": FAKE_KEY, "label": "cool", "org": API_ORG, "by": "aswap claim-due",
+                                "expires_at": "2027-01-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 187.5}
+
+    def test_credit_usd_is_left_out_when_unknown_and_never_above_the_grant(self, monkeypatch):
+        seen: list = []
+        _serve(monkeypatch, {"/api/admin/paid-keys": (200, self.OK)}, seen)
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        cs.push_paid_key(FAKE_KEY, **self.ARGS)
+        cs.push_paid_key(FAKE_KEY, **self.ARGS, credit_usd=999.0)
+        assert "credit_usd" not in seen[0]["body"] and seen[1]["body"]["credit_usd"] == 200.0
+
+    def test_label_and_org_are_sent_in_the_shape_the_route_takes(self, monkeypatch):
+        seen: list = []
+        _serve(monkeypatch, {"/api/admin/paid-keys": (200, self.OK)}, seen)
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        cs.push_paid_key(FAKE_KEY, **{**self.ARGS, "label": "first.last+x", "org": "amin\u2019s Individual Org"})
+        body = seen[0]["body"]
+        assert body["label"] == "first.last-x" and body["org"] == "amin-s-Individual-Org"
+        assert cs.proxy_name("x" * 60) == "x" * 40 and cs.proxy_name("  ") == "unnamed"
+        uuid = "0f0e0d0c-1111-2222-3333-444455556666"
+        assert cs.proxy_name(uuid) == uuid
+
+    def test_an_answer_that_does_not_name_this_key_is_not_a_push(self, monkeypatch):
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        for answer in ({"ok": True}, {"fp8": "00000000"}, "not json"):
+            _serve(monkeypatch, {"/api/admin/paid-keys": (200, answer)}, [])
+            assert cs.push_paid_key(FAKE_KEY, **self.ARGS).result == "retry"
+
+    def test_a_stored_key_the_proxy_cannot_use_says_why(self, monkeypatch):
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        _serve(monkeypatch, {"/api/admin/paid-keys": (200, {**self.OK, "created": False, "usable": False,
+                                                            "why": "out of credit"})}, [])
+        got = cs.push_paid_key(FAKE_KEY, **self.ARGS)
+        assert (got.result, got.usable, got.usable_why) == ("pushed", False, "out of credit")
+
+    def test_a_refusal_says_what_the_proxy_said_without_any_key(self, monkeypatch):
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        said = f"Anthropic refused the key {FAKE_KEY} \x1b[31m<b>"
+        _serve(monkeypatch, {"/api/admin/paid-keys": (422, {"error": said})}, [])
+        got = cs.push_paid_key(FAKE_KEY, **self.ARGS)
+        assert got.result == "failed" and "Anthropic refused the key" in got.why
+        assert FAKE_KEY not in got.why and "\x1b" not in got.why and "<" not in got.why
 
     def test_orf_admin_key_wins_over_the_prod_name(self, monkeypatch):
         seen: list = []
-        _serve(monkeypatch, {"/api/admin/paid-keys": (200, {})}, seen)
+        _serve(monkeypatch, {"/api/admin/paid-keys": (200, self.OK)}, seen)
         monkeypatch.setenv("ORF_ADMIN_KEY", "first")
         monkeypatch.setenv("PROD_ADMIN_API_KEY", "second")
         cs.push_paid_key(FAKE_KEY, **self.ARGS)
@@ -279,15 +356,16 @@ class TestPushProxy:
     def test_404_is_a_route_not_deployed_yet(self, monkeypatch):
         _serve(monkeypatch, {"/api/admin/paid-keys": (404, "<html>not found</html>")}, [])
         monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
-        result, why = cs.push_paid_key(FAKE_KEY, **self.ARGS)
+        result, why = cs.push_paid_key(FAKE_KEY, **self.ARGS)[:2]
         assert result == "pending" and "404" in why
 
     @pytest.mark.parametrize(("status", "body"), [(401, '{"error": {"code": "bad_admin_key"}}'), (500, "boom")])
-    def test_other_errors_fail_without_echoing_anything(self, monkeypatch, status, body):
+    def test_other_errors_fail_or_wait_without_echoing_anything(self, monkeypatch, status, body):
         _serve(monkeypatch, {"/api/admin/paid-keys": (status, body)}, [])
         monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
-        result, why = cs.push_paid_key(FAKE_KEY, **self.ARGS)
-        assert result == "failed" and str(status) in why
+        result, why = cs.push_paid_key(FAKE_KEY, **self.ARGS)[:2]
+        # A refusal is a failure; a proxy that could not tell (5xx) is tried again by the next run.
+        assert result == ("retry" if status >= 500 else "failed") and str(status) in why
         assert FAKE_KEY not in why and FAKE_ADMIN not in why and "boom" not in why
 
     def test_a_plain_http_override_off_this_machine_is_refused(self, monkeypatch):
@@ -307,7 +385,7 @@ class _World:
     """A fake claude.ai + Console + DPAPI + proxy for ``claim-due``."""
 
     def __init__(self, tmp_path, monkeypatch, states: dict, *, grants=(GRANT,), keys=(),
-                 proxy=(201, {"ok": True}), console_session=True):
+                 proxy=(201, PROXY_OK), console_session=True):
         self.tmp = tmp_path
         self.states = dict(states)  # email -> link-state payload
         self.accounts = [(str(i + 1), email, f"chat-{i + 1}") for i, email in enumerate(states)]
@@ -319,6 +397,7 @@ class _World:
         self.grants = tuple(grants)
         self.keys = list(keys)
         self.proxy = proxy
+        self.next_key = FAKE_KEY
         self.sw = _sw(tmp_path, accounts=self.accounts)
         by_org = {org: email for _n, email, org in self.accounts}
         dpapi_dir = tmp_path / "secrets"
@@ -354,9 +433,9 @@ class _World:
 
         def create_key(root, email, ckey, org_uuid, name, *, other_orgs=None, chrome=None):
             self.created.append((email, org_uuid, name))
-            self.keys.append(cs.ApiKey(id="apikey_new", name=name, last4=FAKE_KEY[-4:], created_at=None,
+            self.keys.append(cs.ApiKey(id="apikey_new", name=name, last4=self.next_key[-4:], created_at=None,
                                        status="active", workspace_id="default"))
-            return {"id": "apikey_new", "raw_key": FAKE_KEY}
+            return {"id": "apikey_new", "raw_key": self.next_key}
 
         def dpapi_encrypt_key(raw, name):
             self.dpapi[name] = raw
@@ -364,8 +443,11 @@ class _World:
             return dpapi_dir / f"{name}.dpapi"
 
         def http(url, headers, timeout, body=None):
-            self.pushed.append(json.loads(body))
+            sent = json.loads(body)
+            self.pushed.append(sent)
             status, payload = self.proxy
+            if isinstance(payload, dict) and payload.get("fp8") == "auto":
+                payload = {**payload, "fp8": cs.key_fingerprint(sent["key"])}
             return status, payload if isinstance(payload, str) else json.dumps(payload)
 
         monkeypatch.setattr(cs, "fetch_credit_link", fetch_credit_link)
@@ -394,8 +476,8 @@ class TestClaimDue:
         w.run()
         assert w.linked == [("cool@x.com", API_ORG)]
         assert w.created == [("cool@x.com", API_ORG, "orf-cool")]
-        assert w.pushed == [{"key": FAKE_KEY, "label": "cool", "org": "Own Org",
-                             "expires_at": "2027-01-06T17:40:00Z", "grant_usd": 200.0}]
+        assert w.pushed == [{"key": FAKE_KEY, "label": "cool", "org": API_ORG, "by": "aswap claim-due",
+                             "expires_at": "2027-01-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 200.0}]
         out = capsys.readouterr().out
         lines = {line.split(":")[0].strip(): line for line in out.splitlines() if line.strip().startswith("#")}
         assert len(lines) == 4
@@ -453,18 +535,29 @@ class TestClaimDue:
     def test_a_later_run_sends_the_pending_key_without_making_another(self, tmp_path, monkeypatch, capsys):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, proxy=(404, "not found"))
         w.run()
-        w.proxy = (200, {"ok": True})
+        w.proxy = (200, PROXY_OK)
         w.run()
         assert (len(w.linked), len(w.created), len(w.pushed)) == (1, 1, 2)
         assert w.claims()["cool@x.com"]["pushed"] is True
-        assert "proxy: pushed" in capsys.readouterr().out.splitlines()[-1]
+        last = [ln for ln in capsys.readouterr().out.splitlines() if ln.lstrip().startswith("#")][-1]
+        assert "proxy: pushed" in last
 
     def test_a_refused_push_fails_the_run_but_keeps_the_key_for_the_next(self, tmp_path, monkeypatch, capsys):
-        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, proxy=(500, "boom"))
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE},
+                   proxy=(422, {"error": "Anthropic refused the key"}))
         with pytest.raises(SystemExit):
             w.run()
-        assert "FAILED: proxy: push failed, proxy HTTP 500" in capsys.readouterr().err
+        assert "FAILED: proxy: push failed, proxy HTTP 422: Anthropic refused the key" in capsys.readouterr().err
         assert w.claims()["cool@x.com"]["keySha8"] and not w.claims()["cool@x.com"].get("pushed")
+
+    def test_a_proxy_that_could_not_tell_is_waited_for_not_failed(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, proxy=(503, {"error": "store trouble"}))
+        w.run()  # exit 0: the next run sends it
+        out = capsys.readouterr().out
+        assert "waiting: created key orf-cool" in out and "proxy: push not done, proxy HTTP 503" in out
+        w.proxy = (200, PROXY_OK)
+        w.run()
+        assert len(w.created) == 1 and w.claims()["cool@x.com"]["pushed"] is True
 
     def test_a_credit_not_granted_yet_waits_for_a_later_run(self, tmp_path, monkeypatch, capsys):
         w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, grants=())
@@ -978,3 +1071,541 @@ class TestSecondReview:
         self._direct(tmp_path, monkeypatch, (500, "{}"), [other])
         with pytest.raises(cs.ConsoleError, match="linked to Other"):
             cs._link_credit(_sw(tmp_path), SimpleNamespace(account="7", org=API_ORG, yes=True))
+
+
+# --- notices, monthly renewals (the follow-up to T-23566) ---------------------------------------
+
+GRANT_2 = cs.CreditGrant(name="API credit (Ultra)", remaining_usd=200.0, granted_usd=200.0,
+                         expires_at="2027-02-06T17:40:00Z", granted_at="2027-01-06T17:41:00Z", kind="promo")
+FP8_2 = cs.key_fingerprint(FAKE_KEY_2)
+
+
+def _linked(last="2026-12-07T17:40:00Z", nxt="2027-01-06T17:40:00Z", **over):
+    return {**LINKED, "next_grant_at": nxt, "last_grant": {"amount_usd": "200.00", "period_start_at": last}, **over}
+
+
+def _at(monkeypatch, iso: str):
+    when = datetime.fromisoformat(iso).replace(tzinfo=timezone.utc)
+    monkeypatch.setattr(cs, "_now", lambda: when)
+
+
+def _sent(channel: str) -> list:
+    return [n for n in NOTICES if n[0] == channel]
+
+
+def _age_notices(w, seconds: float):
+    """Make every recorded notice ``seconds`` older."""
+    claims = w.claims()
+    for rec in claims[cs.NOTICES_KEY].values():
+        rec["ts"] -= seconds
+    cs._claims_save(w.tmp, claims)
+
+
+class TestReminder:
+    LINE = "wait@x.com credit claimable tomorrow at 17:40Z, about $200"
+
+    def test_the_day_before_one_reminder_goes_to_both_channels_once(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"wait@x.com": PENDING})
+        _at(monkeypatch, "2026-12-06T18:00:00")
+        w.run()
+        w.run()
+        w.run()
+        assert NOTICES == [
+            ("widget", "reminder", "Credit claimable tomorrow: wait", self.LINE),
+            ("mail", "reminder", self.LINE, self.LINE + "\n\nAccount #1. Sent by aswap console claim-due."),
+        ]
+        rec = w.claims()[cs.NOTICES_KEY]["wait@x.com|remind:20261207T1740"]
+        assert (rec["widget"], rec["mail"], rec["line"]) == ("sent", "sent", self.LINE)
+
+    @pytest.mark.parametrize("now", ["2026-12-05T12:00:00", "2026-12-06T17:00:00", "2026-12-07T17:41:00"])
+    def test_no_reminder_more_than_a_day_ahead_or_after(self, tmp_path, monkeypatch, now):
+        w = _World(tmp_path, monkeypatch, {"wait@x.com": PENDING})
+        _at(monkeypatch, now)
+        w.run()
+        assert NOTICES == []
+
+    def test_on_the_day_itself_it_says_today(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"wait@x.com": PENDING})
+        _at(monkeypatch, "2026-12-07T01:00:00")
+        w.run()
+        assert _sent("widget")[0][3] == "wait@x.com credit claimable today at 17:40Z, about $200"
+
+    def test_a_plan_whose_credit_is_not_known_says_so_instead_of_guessing(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"team@x.com": PENDING})
+        monkeypatch.setattr(bs, "fetch_organizations", lambda key: [{"uuid": "chat-1", "raven_type": "team"}])
+        _at(monkeypatch, "2026-12-06T18:00:00")
+        w.run()
+        assert _sent("mail")[0][2] == "team@x.com credit claimable tomorrow at 17:40Z, amount unknown"
+
+    def test_the_amount_billing_states_wins_over_the_plans(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"team@x.com": {**PENDING, "monthly_credit_usd": "133.23"}})
+        monkeypatch.setattr(bs, "fetch_organizations", lambda key: pytest.fail("the plan is not read"))
+        _at(monkeypatch, "2026-12-06T18:00:00")
+        w.run()
+        assert _sent("mail")[0][2].endswith("about $133.23")
+
+    def test_a_plan_that_cannot_be_read_is_unknown(self, tmp_path, monkeypatch):
+        def down(key):
+            raise bs.BillingSessionError("claude.ai is down")
+
+        w = _World(tmp_path, monkeypatch, {"wait@x.com": PENDING})
+        monkeypatch.setattr(bs, "fetch_organizations", down)
+        _at(monkeypatch, "2026-12-06T18:00:00")
+        w.run()
+        assert _sent("mail")[0][2].endswith("amount unknown")
+
+    def test_a_dry_run_sends_nothing_and_says_what_it_would(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"wait@x.com": PENDING})
+        _at(monkeypatch, "2026-12-06T18:00:00")
+        w.run(yes=False)
+        assert NOTICES == [] and w.claims() == {}
+        assert f"notice (dry run, not sent): {self.LINE}" in capsys.readouterr().out
+
+    def test_no_notify_sends_and_records_nothing(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"wait@x.com": PENDING})
+        _at(monkeypatch, "2026-12-06T18:00:00")
+        w.run(no_notify=True)
+        assert NOTICES == [] and cs.NOTICES_KEY not in w.claims()
+
+    def test_a_linked_plans_next_credit_is_reminded_the_day_before(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"done@x.com": _linked()})
+        _at(monkeypatch, "2027-01-05T18:00:00")
+        w.run()
+        w.run()
+        line = "done@x.com next credit claimable tomorrow at 17:40Z, about $200"
+        assert [n[:2] for n in NOTICES] == [("widget", "reminder"), ("mail", "reminder")]
+        assert _sent("mail")[0][2] == line
+
+    def test_a_held_credit_is_not_reminded(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"done@x.com": _linked(grants_held_reason="subscription_not_active")})
+        _at(monkeypatch, "2027-01-05T18:00:00")
+        w.run()
+        assert NOTICES == []
+
+
+class TestClaimNotices:
+    WON = f"cool@x.com claimed $200, key live on prod ({FP8}), expires 2027-01-06"
+
+    def test_a_claim_says_what_was_claimed_and_that_the_key_is_live_once(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run()
+        w.run()
+        w.run()
+        assert NOTICES == [
+            ("widget", "success", "Credit claimed: cool", self.WON),
+            ("mail", "success", self.WON, self.WON + "\n\nAccount #1. Sent by aswap console claim-due."),
+        ]
+        assert w.claims()[cs.NOTICES_KEY][f"cool@x.com|claimed:{FP8}"]["mail"] == "sent"
+
+    def test_no_notice_and_no_record_holds_a_key(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run()
+        text = json.dumps(NOTICES) + (tmp_path / cs.CLAIMS_FILE).read_text(encoding="utf-8")
+        assert FAKE_KEY not in text and FAKE_ADMIN not in text and "sk-" not in text
+        assert FAKE_KEY not in capsys.readouterr().out
+
+    def test_a_key_shaped_text_never_gets_into_a_notice(self):
+        note = cs._fail_note("a@x.com", "7", f"the proxy said {FAKE_KEY} was bad \x1b[31m", 1)
+        assert FAKE_KEY not in note["line"] and "sk-" not in note["line"] and "\x1b" not in note["line"]
+        assert len(cs._note("k", "failure", "x" * 900)["line"]) == 300
+
+    def test_a_channel_that_could_not_take_it_is_tried_again_and_the_other_is_not(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        MAIL["answer"] = "pending"
+        w.run()
+        w.run()
+        assert (len(_sent("widget")), len(_sent("mail"))) == (1, 2)
+        MAIL["answer"] = "sent"
+        w.run()
+        w.run()
+        assert (len(_sent("widget")), len(_sent("mail"))) == (1, 3)
+
+    def test_a_channel_is_given_up_after_three_days(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        MAIL.update(answer="pending", widget="pending")
+        w.run()
+        _age_notices(w, 3 * 86400 + 60)
+        w.run()
+        assert (len(_sent("widget")), len(_sent("mail"))) == (1, 1)
+
+    def test_a_machine_with_no_widget_and_a_refused_mail_are_final(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        MAIL.update(answer="refused", widget="off")
+        w.run()
+        w.run()
+        assert (len(_sent("widget")), len(_sent("mail"))) == (1, 1)
+
+    def test_a_key_waiting_for_the_proxy_says_why_then_says_live(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, proxy=(404, "not found"))
+        w.run()
+        w.run()
+        (mail,) = _sent("mail")
+        assert mail[1] == "warning"
+        assert mail[2] == (f"cool@x.com claimed $200, key saved ({FP8}), waiting for prod: the proxy has no "
+                           "paid-keys route yet (404); expires 2027-01-06")
+        w.proxy = (200, PROXY_OK)
+        w.run()
+        assert _sent("mail")[-1][1:3] == ("success", self.WON)
+
+    def test_a_key_the_proxy_stores_but_cannot_use_is_a_warning(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE},
+                   proxy=(200, {**PROXY_OK, "created": False, "usable": False, "why": "out of credit"}))
+        w.run()
+        (mail,) = _sent("mail")
+        assert mail[1] == "warning" and f"stored on prod ({FP8}) but not usable: out of credit" in mail[2]
+
+    def test_without_push_proxy_it_says_the_key_was_saved_only(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run(push_proxy=False)
+        assert _sent("mail")[0][2] == (f"cool@x.com claimed $200, key saved ({FP8}), not sent to prod "
+                                       "(no --push-proxy), expires 2027-01-06")
+
+
+class TestFailureNotices:
+    NO_ORG = {"status": "eligible", "candidates": [], "terms": {"version": "2026-10-01"}}
+
+    def test_a_failure_says_the_reason_and_what_a_person_must_do_once(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
+        for _ in range(3):
+            with pytest.raises(SystemExit):
+                w.run()
+        (widget,), (mail,) = _sent("widget"), _sent("mail")
+        assert widget[1:3] == ("failure", "Credit claim failed: cool")
+        assert mail[2].startswith("cool@x.com (#1) credit claim failed: --org auto found no linkable org")
+        assert mail[2].endswith("Needed: no Console org: run aswap login 1 -c, then the next run links it")
+
+    def test_a_failure_that_names_its_own_fix_gets_no_second_instruction(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.sw._sessions = bs.SessionStore(tmp_path / "none")
+        with pytest.raises(SystemExit):
+            w.run()
+        line = _sent("mail")[0][2]
+        assert line == "cool@x.com (#1) credit claim failed: no claude.ai session (aswap login 1 --auto)"
+
+    def test_a_sign_in_wall_asks_for_a_sign_in_by_hand(self, tmp_path, monkeypatch):
+        assert cs._needed("Console sign-in stopped (captcha): a puzzle", "9") == \
+            "sign in to the Console by hand: aswap login 9 -c"
+        assert "aswap console claim-due 9" in cs._needed("something else", "9")
+
+    def test_a_fixed_failure_that_comes_back_within_a_day_is_not_sent_again(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
+        with pytest.raises(SystemExit):
+            w.run()
+        w.states["cool@x.com"] = NO_PLAN
+        w.run()  # a clean run: the failure is over
+        assert next(iter(w.claims()[cs.NOTICES_KEY].values()))["clearedAt"]
+        w.states["cool@x.com"] = self.NO_ORG
+        with pytest.raises(SystemExit):
+            w.run()
+        assert len(_sent("mail")) == 1
+
+    def test_the_same_failure_a_day_after_it_was_fixed_is_a_new_one(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
+        with pytest.raises(SystemExit):
+            w.run()
+        w.states["cool@x.com"] = NO_PLAN
+        w.run()
+        _age_notices(w, 86400 + 60)
+        w.states["cool@x.com"] = self.NO_ORG
+        with pytest.raises(SystemExit):
+            w.run()
+        assert len(_sent("mail")) == 2 and len(_sent("widget")) == 2
+
+    def test_a_step_a_later_run_finishes_is_told_only_after_six_hours_of_it(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, proxy=(503, {"error": "store trouble"}))
+        for _ in range(5):
+            w.run()
+        assert NOTICES == []
+        w.run()
+        w.run()
+        (mail,) = _sent("mail")
+        assert mail[1] == "failure" and "proxy: push not done, proxy HTTP 503" in mail[2]
+
+    def test_a_surprise_is_told_on_its_third_run(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+
+        def boom(*a, **k):
+            raise RuntimeError(f"oops {FAKE_KEY}")
+
+        monkeypatch.setattr(cs, "_pick_link_org", boom)
+        for n in range(3):
+            with pytest.raises(SystemExit):
+                w.run()
+            assert len(_sent("mail")) == (1 if n == 2 else 0)
+        assert _sent("mail")[0][2].startswith("cool@x.com (#1) credit claim failed: unexpected RuntimeError")
+        assert FAKE_KEY not in json.dumps(NOTICES)
+
+    def test_a_notice_that_cannot_go_out_never_costs_the_claim(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+
+        def broken(*a, **k):
+            raise OSError("no powershell")
+
+        monkeypatch.setattr(cs, "send_widget_notice", broken)
+        w.run()
+        assert w.claims()["cool@x.com"]["pushed"] is True
+        assert "notice not sent (OSError)" in capsys.readouterr().out
+
+    def test_a_credit_never_granted_is_a_failure_after_three_days(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE}, grants=())
+        w.run()
+        assert "credit not granted yet" in capsys.readouterr().out and NOTICES == []
+        _at(monkeypatch, "2026-12-10T19:00:00")  # 73 h after the link
+        with pytest.raises(SystemExit):
+            w.run()
+        assert "no credit granted 73 h after 2026-12-07 18:00Z" in capsys.readouterr().err
+        assert "check the org's Billing page" in _sent("mail")[0][2]
+
+
+class TestRenewal:
+    def _claimed(self, tmp_path, monkeypatch):
+        """A credit claimed in December, its grant date noted by the run after."""
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run()
+        w.states["cool@x.com"] = _linked()
+        w.run()
+        assert w.claims()["cool@x.com"]["lastGrantAt"] == "2026-12-07T17:40:00Z"
+        NOTICES.clear()
+        return w
+
+    def _january(self, w, monkeypatch, grants=(GRANT, GRANT_2)):
+        _at(monkeypatch, "2027-01-06T18:00:00")
+        w.states["cool@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.grants = tuple(grants)
+        w.next_key = FAKE_KEY_2
+
+    def test_the_next_months_credit_gets_its_own_key_on_the_proxy_with_no_hands(self, tmp_path, monkeypatch):
+        w = self._claimed(tmp_path, monkeypatch)
+        self._january(w, monkeypatch)
+        w.run()
+        assert w.linked == [("cool@x.com", API_ORG)]  # the link itself is never sent again
+        assert w.created == [("cool@x.com", API_ORG, "orf-cool"), ("cool@x.com", API_ORG, "orf-cool-20270106")]
+        assert w.pushed[-1] == {"key": FAKE_KEY_2, "label": "cool-20270106", "org": API_ORG,
+                                "expires_at": "2027-02-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 200.0,
+                                "by": "aswap claim-due"}
+        assert w.dpapi == {"anthropic-credit-cool": FAKE_KEY, "anthropic-credit-cool-20270106": FAKE_KEY_2}
+        claim = w.claims()["cool@x.com"]
+        assert (claim["keySha8"], claim["cycle"], claim["pushed"]) == (FP8_2, "20270106", True)
+        assert claim["history"][0]["keySha8"] == FP8 and claim["nextGrantAt"] == "2027-02-06T17:40:00Z"
+        assert _sent("mail")[0][2] == f"cool@x.com claimed $200, key live on prod ({FP8_2}), expires 2027-02-06"
+
+    def test_the_runs_after_a_renewal_do_nothing_more(self, tmp_path, monkeypatch, capsys):
+        w = self._claimed(tmp_path, monkeypatch)
+        self._january(w, monkeypatch)
+        w.run()
+        w.run()
+        w.run()
+        assert len(w.created) == 2 and len(w.pushed) == 2 and len(_sent("mail")) == 1
+        assert "skipped: already linked to Own Org" in capsys.readouterr().out.splitlines()[-1]
+
+    def test_what_is_left_of_the_credit_is_sent_as_credit_usd(self, tmp_path, monkeypatch):
+        w = self._claimed(tmp_path, monkeypatch)
+        self._january(w, monkeypatch, grants=(GRANT, cs.CreditGrant(
+            name="API credit (Ultra)", remaining_usd=187.5, granted_usd=200.0,
+            expires_at="2027-02-06T17:40:00Z", granted_at="2027-01-06T17:41:00Z", kind="promo")))
+        w.run()
+        assert (w.pushed[-1]["grant_usd"], w.pushed[-1]["credit_usd"]) == (200.0, 187.5)
+
+    def test_last_months_grant_is_never_taken_for_the_new_one(self, tmp_path, monkeypatch, capsys):
+        w = self._claimed(tmp_path, monkeypatch)
+        self._january(w, monkeypatch, grants=(GRANT,))  # the Console does not show January's credit yet
+        w.run()
+        assert len(w.created) == 1 and "credit not granted yet" in capsys.readouterr().out
+        w.grants = (GRANT, GRANT_2)
+        w.run()
+        assert w.created[-1] == ("cool@x.com", API_ORG, "orf-cool-20270106")
+
+    def test_a_dry_run_says_a_new_credit_would_get_its_key(self, tmp_path, monkeypatch, capsys):
+        w = self._claimed(tmp_path, monkeypatch)
+        self._january(w, monkeypatch)
+        before = w.claims()
+        w.run(yes=False)
+        assert "new credit granted 2027-01-06 17:40Z: would make its key and push it to the proxy" in \
+            capsys.readouterr().out
+        assert len(w.created) == 1 and w.claims() == before
+
+    def test_a_held_credit_starts_no_renewal(self, tmp_path, monkeypatch):
+        w = self._claimed(tmp_path, monkeypatch)
+        self._january(w, monkeypatch)
+        w.states["cool@x.com"]["grants_held_reason"] = "subscription_not_active"
+        w.run()
+        assert len(w.created) == 1 and "cycle" not in w.claims()["cool@x.com"]
+
+    def test_the_same_grant_seen_again_starts_nothing(self, tmp_path, monkeypatch):
+        w = self._claimed(tmp_path, monkeypatch)
+        _at(monkeypatch, "2026-12-20T12:00:00")
+        w.run()
+        assert len(w.created) == 1 and len(w.pushed) == 1 and NOTICES == []
+
+    def test_a_credit_linked_before_claim_due_is_followed_from_its_next_grant(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"done@x.com": _linked()})
+        w.run(yes=False)
+        assert w.claims() == {}  # a dry run notes nothing
+        w.run()
+        claim = w.claims()["done@x.com"]
+        assert claim["adopted"] is True and claim["consoleOrgId"] == API_ORG and "keySha8" not in claim
+        assert (w.created, w.pushed, NOTICES) == ([], [], [])  # its present key is left alone
+        assert "skipped: already linked to Own Org" in capsys.readouterr().out
+        _at(monkeypatch, "2027-01-06T18:00:00")
+        w.states["done@x.com"] = _linked(last="2027-01-06T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.run()  # the Console still shows only December's grant: it is not taken for January's
+        assert w.created == []
+        w.grants = (GRANT, GRANT_2)
+        w.run()
+        assert w.created == [("done@x.com", API_ORG, "orf-done-20270106")]
+        assert w.pushed[-1]["label"] == "done-20270106" and w.pushed[-1]["expires_at"] == "2027-02-06T17:40:00Z"
+
+    def test_a_credit_linked_by_hand_with_no_grant_yet_is_followed_from_its_first(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"done@x.com": LINKED}, grants=())
+        w.run()
+        assert w.claims()["done@x.com"]["lastGrantAt"] == ""
+        w.states["done@x.com"] = _linked(last="2026-12-08T09:00:00Z")
+        w.grants = (cs.CreditGrant(name="API credit", remaining_usd=200.0, granted_usd=200.0,
+                                   expires_at="2027-01-08T09:00:00Z", granted_at="2026-12-08T09:00:10Z",
+                                   kind="promo"),)
+        w.run()
+        assert w.created == [("done@x.com", API_ORG, "orf-done-20261208")]
+
+    def test_without_dpapi_nothing_is_followed(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"done@x.com": _linked()})
+        w.run(dpapi=False, push_proxy=False)
+        assert "done@x.com" not in w.claims()
+
+
+class TestSenders:
+    def _script(self, tmp_path, monkeypatch, returncode=0, raises=None):
+        script = tmp_path / "needs-you.ps1"
+        script.write_text("# stand-in", encoding="utf-8")
+        monkeypatch.setenv(cs.NOTICE_SCRIPT_ENV, str(script))
+        monkeypatch.delenv(cs.NOTICE_NAME_ENV, raising=False)
+        monkeypatch.setattr(cs, "_widget_supported", lambda: True)
+        calls: list = []
+
+        def run(cmd, **kw):
+            calls.append((cmd, kw))
+            if raises:
+                raise raises
+            return SimpleNamespace(returncode=returncode)
+
+        monkeypatch.setattr(cs.subprocess, "run", run)
+        return script, calls
+
+    def test_the_widget_command_is_the_owners_line_with_no_force_or_blink(self, tmp_path, monkeypatch):
+        script, calls = self._script(tmp_path, monkeypatch)
+        line = "cool@x.com claimed $200, key live on prod (1a2b3c4d), expires 2027-01-06"
+        assert REAL_WIDGET("success", "Credit claimed: cool", line) == "sent"
+        (cmd, kw), = calls
+        assert cmd == ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                       "-Name", "openrouterfree-misc", "-Kind", "attention",
+                       "-Reason", "Credit claimed: cool", "-Details", line]
+        assert "-Force" not in cmd and "-Blink" not in cmd and kw.get("shell") is not True
+
+    def test_only_a_failure_is_a_blocker(self, tmp_path, monkeypatch):
+        _script, calls = self._script(tmp_path, monkeypatch)
+        for kind in ("reminder", "success", "warning", "failure"):
+            REAL_WIDGET(kind, "r", "d")
+        assert [c[0][c[0].index("-Kind") + 1] for c in calls] == ["attention"] * 3 + ["blocker"]
+
+    def test_the_session_name_can_be_set(self, tmp_path, monkeypatch):
+        _script, calls = self._script(tmp_path, monkeypatch)
+        monkeypatch.setenv(cs.NOTICE_NAME_ENV, "aswap-claims")
+        REAL_WIDGET("success", "r", "d")
+        assert calls[0][0][calls[0][0].index("-Name") + 1] == "aswap-claims"
+
+    def test_a_widget_that_did_not_take_it_is_pending(self, tmp_path, monkeypatch):
+        self._script(tmp_path, monkeypatch, returncode=1)
+        assert REAL_WIDGET("success", "r", "d") == "pending"
+        self._script(tmp_path, monkeypatch, raises=subprocess.TimeoutExpired("powershell.exe", 45))
+        assert REAL_WIDGET("success", "r", "d") == "pending"
+
+    def test_no_widget_on_this_machine_is_off_and_runs_nothing(self, tmp_path, monkeypatch):
+        _script, calls = self._script(tmp_path, monkeypatch)
+        monkeypatch.setenv(cs.NOTICE_SCRIPT_ENV, str(tmp_path / "missing.ps1"))
+        assert REAL_WIDGET("success", "r", "d") == "off"
+        monkeypatch.setattr(cs, "_widget_supported", lambda: False)
+        assert REAL_WIDGET("success", "r", "d") == "off" and calls == []
+
+    def test_the_mail_goes_to_the_proxys_notice_route_with_the_admin_key(self, monkeypatch):
+        seen: list = []
+        _serve(monkeypatch, {"/api/admin/notice": (200, {"sent": True})}, seen)
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        assert REAL_MAIL("s" * 200, "b" * 5000, "success") == "sent"
+        (sent,) = seen
+        assert sent["url"] == "https://proxyai.devino.ca/api/admin/notice"
+        assert sent["headers"]["Authorization"] == f"Bearer {FAKE_ADMIN}"
+        assert sent["body"] == {"subject": "s" * 150, "body": "b" * 4000, "kind": "success"}
+
+    @pytest.mark.parametrize(("status", "answer"), [(200, "sent"), (404, "pending"), (503, "pending"),
+                                                    (401, "pending"), (400, "refused")])
+    def test_what_each_answer_of_the_route_means(self, monkeypatch, status, answer):
+        _serve(monkeypatch, {"/api/admin/notice": (status, {"sent": False, "deduped": True})}, [])
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        assert REAL_MAIL("s", "b", "reminder") == answer
+
+    def test_no_admin_key_or_no_proxy_is_pending(self, monkeypatch):
+        seen: list = []
+        _serve(monkeypatch, {}, seen)
+        for name in cs._ADMIN_KEY_ENVS:
+            monkeypatch.delenv(name, raising=False)
+        assert REAL_MAIL("s", "b", "reminder") == "pending" and seen == []
+
+        def down(*a, **k):
+            raise bs.BillingSessionError("unreachable")
+
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        monkeypatch.setattr(bs, "_http_get", down)
+        assert REAL_MAIL("s", "b", "reminder") == "pending"
+
+
+class TestOnProdByOrgId:
+    def test_a_key_the_proxy_files_under_the_console_org_id_is_found(self):
+        prod = [{"fp8": "deadbeef", "org": API_ORG, "label": "cool-20270106", "usable": True}]
+        assert cs.prod_state(_org(key_name="other"), "zzz@x.com", prod, []) == "on prod: deadbeef live"
+
+
+def test_amounts_are_plain_and_never_guessed():
+    assert (cs._usd("200.00"), cs._usd(133.23), cs._usd(None), cs._usd("?")) == ("$200", "$133.23", "unknown", "unknown")
+
+
+def test_old_notice_records_are_dropped(tmp_path, monkeypatch):
+    w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+    w.run()
+    _age_notices(w, 121 * 86400)
+    w.states["cool@x.com"] = NO_PLAN
+    w.run()
+    assert w.claims()[cs.NOTICES_KEY] == {}
+
+
+class TestRenewalByTheNextDate:
+    """``link-state`` slow to name the new grant: the date of the next credit moving on is enough."""
+
+    def _january_by_date_only(self, tmp_path, monkeypatch):
+        w = TestRenewal()._claimed(tmp_path, monkeypatch)
+        assert w.claims()["cool@x.com"]["nextGrantAt"] == "2027-01-06T17:40:00Z"
+        _at(monkeypatch, "2027-01-06T18:00:00")
+        w.states["cool@x.com"] = _linked(last="2026-12-07T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.grants = (GRANT, GRANT_2)
+        w.next_key = FAKE_KEY_2
+        return w
+
+    def test_a_passed_next_date_replaced_by_a_later_one_is_a_renewal(self, tmp_path, monkeypatch):
+        w = self._january_by_date_only(tmp_path, monkeypatch)
+        w.run()
+        assert w.created[-1] == ("cool@x.com", API_ORG, "orf-cool-20270106")
+        assert w.pushed[-1]["expires_at"] == "2027-02-06T17:40:00Z"
+
+    def test_the_period_start_catching_up_later_is_not_a_second_renewal(self, tmp_path, monkeypatch):
+        w = self._january_by_date_only(tmp_path, monkeypatch)
+        w.run()
+        w.states["cool@x.com"] = _linked(last="2027-01-05T11:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.run()
+        w.run()
+        assert len(w.created) == 2 and len(w.pushed) == 2
+        assert w.claims()["cool@x.com"]["lastGrantAt"] == "2027-01-05T11:40:00Z"
+
+    def test_a_next_date_not_yet_passed_is_no_renewal(self, tmp_path, monkeypatch):
+        w = TestRenewal()._claimed(tmp_path, monkeypatch)
+        _at(monkeypatch, "2027-01-06T17:00:00")
+        w.states["cool@x.com"] = _linked(last="2026-12-07T17:40:00Z", nxt="2027-02-06T17:40:00Z")
+        w.run()
+        assert len(w.created) == 1
