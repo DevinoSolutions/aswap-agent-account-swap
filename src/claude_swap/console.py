@@ -2411,8 +2411,8 @@ def resolve_widget_notice(item_id: str) -> str:
 
 
 # "needs-you: blocker <id> recorded for ..." / "needs-you: blocker <id> for '<name>' already open, refreshed"
-_WIDGET_FILED = re.compile(r"needs-you: \w+ ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) (?:recorded|for )")
-_WIDGET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_WIDGET_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
+_WIDGET_FILED = re.compile(rf"needs-you: (?:blocker|attention|review) ({_WIDGET_ID.pattern}) (?:recorded|for )")
 
 
 def _widget_run(*args: str) -> tuple[str, str]:
@@ -2457,6 +2457,7 @@ def _notice_record(notices: dict, email: str, note: dict) -> dict | None:
             rec.pop("clearedAt")  # the same trouble is back within a day: the mail is not sent again
             if rec.pop("resolved", None) is not None and rec.get("widget") == "sent":
                 rec["widget"] = "again"  # but its badge was taken off the widget: put it back
+                rec.pop("widgetId", None)  # under whatever id the widget gives it this time
         else:
             rec = None
     if rec is None:
@@ -2514,10 +2515,11 @@ def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dic
             # fails three times, works, and fails three times is never told. (Only a clean run:
             # a failure whose words change from run to run is still one that goes on.)
             del notices[name]
-            continue
-        if not rec.get("clearedAt"):
+        elif not rec.get("clearedAt"):
             rec["clearedAt"] = bs._now_iso()
-        _resolve_blocker(rec)
+    for name in mine if clean else ():
+        if name in notices:
+            _resolve_blocker(notices[name], notices)
     # Old records go, but never one whose notice this run still names: it would be sent again.
     for name in [n for n, r in notices.items() if n.startswith(f"{email}|") and n not in live
                  and now - float(r.get("ts") or 0) > _NOTICE_KEEP_S]:
@@ -2531,21 +2533,30 @@ def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dic
         _claims_save(sw.backup_dir, claims)
 
 
-def _resolve_blocker(rec: dict) -> None:
+def _resolve_blocker(rec: dict, notices: dict) -> None:
     """Take a failure's own "Credit claim failed" badge off the widget, now that it is over.
 
     Once, by the id the widget gave when it was filed, and noted on the
     record (``resolved``) whatever the widget answered. A badge with no
     known id is left: clearing by session name would take other notices
-    with it.
+    with it. The widget keeps one item per reason, so two failures can
+    share an id (two reasons of one account, two accounts with the same
+    user name): the item goes only when every one of them is over.
     """
     if "resolved" in rec or rec.get("widget") not in ("sent", "again"):
         return
-    if not rec.get("widgetId"):
+    item = rec.get("widgetId")
+    if not item:
         rec["resolved"] = "no id"
         return
-    rec["resolved"] = resolve_widget_notice(rec["widgetId"])
-    print(dimmed(f"     notice: the failure is over, widget blocker {rec['widgetId']} resolve {rec['resolved']}"))
+    shared = [r for r in notices.values() if isinstance(r, dict) and r.get("widgetId") == item
+              and r.get("widget") in ("sent", "again") and "resolved" not in r]
+    if any(not r.get("clearedAt") for r in shared):
+        return
+    answer = resolve_widget_notice(item)
+    for other in shared:
+        other["resolved"] = answer
+    print(dimmed(f"     notice: the failure is over, widget blocker {item} resolve {answer}"))
 
 
 def _claim_finish(sw, num: str, email: str, claims: dict, args, ctx: dict) -> str:

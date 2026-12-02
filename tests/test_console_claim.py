@@ -80,6 +80,8 @@ def _no_real_notices(monkeypatch):
     def widget(kind, reason, details):
         NOTICES.append(("widget", kind, reason, details))
         if MAIL["widget"] == "sent" and MAIL.get("ids", True):
+            if MAIL["ids"] == "by reason":  # as the widget does: one open item per reason
+                return f"sent {MAIL.setdefault('open', {}).setdefault(reason, 'wid-%d' % len(_sent('widget')))}"
             return f"sent wid-{len(_sent('widget'))}"
         return MAIL["widget"]
 
@@ -92,7 +94,8 @@ def _no_real_notices(monkeypatch):
         return MAIL.get("resolve", "sent")
 
     MAIL.pop("resolve", None)
-    MAIL.pop("ids", None)
+    MAIL["ids"] = True
+    MAIL.pop("open", None)
     monkeypatch.setattr(cs, "resolve_widget_notice", resolve)
     monkeypatch.setattr(cs, "send_widget_notice", widget)
     monkeypatch.setattr(cs, "send_mail_notice", mail)
@@ -1979,20 +1982,55 @@ class TestFlappingAndResolve:
                 return SimpleNamespace(returncode=0, stdout=out)
             monkeypatch.setattr(cs.subprocess, "run", fake)
 
-        run(b"needs-you: blocker b-7f3a recorded for 'openrouterfree-misc' (shows in the magent widget)\r\n")
-        assert REAL_WIDGET("failure", "r", "d") == "sent b-7f3a"
-        run("needs-you: blocker b-7f3a for 'openrouterfree-misc' already open, refreshed\n")
-        assert REAL_WIDGET("failure", "r", "d") == "sent b-7f3a"
-        run(b"needs-you: alerted for 'openrouterfree-misc'\n")
-        assert REAL_WIDGET("failure", "r", "d") == "sent"
+        run(b"needs-you: blocker 20261202-041500-7f3a recorded for 'openrouterfree-misc' (shows in the magent widget)\r\n")
+        assert REAL_WIDGET("failure", "r", "d") == "sent 20261202-041500-7f3a"
+        run("needs-you: blocker 20261202-041500-7f3a for 'openrouterfree-misc' already open, refreshed\n")
+        assert REAL_WIDGET("failure", "r", "d") == "sent 20261202-041500-7f3a"
+        for other in (b"needs-you: alerted for 'openrouterfree-misc'\n", b"needs-you: blink started for 'x'\n",
+                      b"needs-you: resolved 2 blocker(s) for 'x'\n", b""):
+            run(other)
+            assert REAL_WIDGET("failure", "r", "d") == "sent"
 
     def test_the_resolve_command_always_names_one_item(self, tmp_path, monkeypatch):
         script, calls = TestSenders()._script(tmp_path, monkeypatch)
-        assert REAL_RESOLVE("b-7f3a") == "sent"
+        assert REAL_RESOLVE("20261202-041500-7f3a") == "sent"
         assert calls[0][0] == ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                               "-Name", "openrouterfree-misc", "-Resolve", "-Id", "b-7f3a"]
-        for bad in ("", "two words", "-Force", "x" * 80):
+                               "-Name", "openrouterfree-misc", "-Resolve", "-Id", "20261202-041500-7f3a"]
+        for bad in ("", "two words", "-Force", "x" * 80, "b-7f3a", "20261202-041500-7f3a\n", "started"):
             assert REAL_RESOLVE(bad) == "pending"
         assert len(calls) == 1
         monkeypatch.setattr(cs, "_widget_supported", lambda: False)
-        assert REAL_RESOLVE("b-7f3a") == "off"
+        assert REAL_RESOLVE("20261202-041500-7f3a") == "off"
+
+    def test_an_item_two_accounts_share_stays_until_both_failures_are_over(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"amin@x.com": self.NO_ORG, "amin@y.com": self.NO_ORG})
+        MAIL["ids"] = "by reason"  # the reason names the user, and both are "amin"
+        with pytest.raises(SystemExit):
+            w.run()
+        recs = w.claims()[cs.NOTICES_KEY]
+        assert len({r["widgetId"] for r in recs.values()}) == 1 and len(recs) == 2
+        w.states["amin@x.com"] = NO_PLAN
+        with pytest.raises(SystemExit):
+            w.run()
+        assert _sent("resolve") == []  # amin@y.com still fails under the same item
+        w.states["amin@y.com"] = NO_PLAN
+        w.run()
+        w.run()
+        assert len(_sent("resolve")) == 1
+        assert {r["resolved"] for r in w.claims()[cs.NOTICES_KEY].values()} == {"sent"}
+
+    def test_a_badge_put_back_without_an_id_is_not_resolved_under_its_old_one(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
+        with pytest.raises(SystemExit):
+            w.run()
+        w.states["cool@x.com"] = NO_PLAN
+        w.run()
+        MAIL["ids"] = False
+        w.states["cool@x.com"] = self.NO_ORG
+        with pytest.raises(SystemExit):
+            w.run()
+        w.states["cool@x.com"] = NO_PLAN
+        w.run()
+        assert [n[1] for n in _sent("resolve")] == ["wid-1"]
+        (rec,) = w.claims()[cs.NOTICES_KEY].values()
+        assert rec["resolved"] == "no id" and "widgetId" not in rec
