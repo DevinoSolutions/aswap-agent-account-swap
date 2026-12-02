@@ -781,23 +781,22 @@ def _resets_all(sw, as_json: bool) -> None:
     anchors = sw._anchors.rows()
     identities = {str(i[0]): (i[1], i[3] or "") for i in info}
     records = sw._billing.records(identities)
-    out, present = [], set()
+    rows, present = [], set()
     for num, email, _on, org, _a, _c, _al in info:
         key = f"{email}|{org or ''}"
         present.add(key)
         view = billing.get(str(num))
-        ov = resets_overview(view, anchors.get(key), records.get(str(num)))
-        out.append({"number": num, "email": email, "plan": billing_text(view), **ov})
+        rows.append((num, email, billing_text(view), resets_overview(view, anchors.get(key), records.get(str(num)))))
     for key, row in anchors.items():
         if key not in present and (row.get("resetsHeld") or row.get("resetsUsed")):
-            out.append({"number": row.get("lastSlot"), "email": row["email"], "plan": "removed from aswap",
-                        **resets_overview(None, row)})
+            rows.append((row.get("lastSlot"), row["email"], "removed from aswap", resets_overview(None, row)))
     if as_json:
-        print(json.dumps(out, indent=2))
+        print(json.dumps(
+            [{"number": n, "email": e, "plan": p, **ov} for n, e, p, ov in rows], indent=2))
         return
-    for r in out:
-        print(f"  {r['number']}: {r['email']}  {muted(r['plan'] or '')}")
-        for line in resets_overview_lines(r):
+    for num, email, plan, ov in rows:
+        print(f"  {num}: {email}  {muted(plan or '')}")
+        for line in resets_overview_lines(ov):
             print(f"     {line}")
 
 
