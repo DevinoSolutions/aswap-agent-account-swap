@@ -423,6 +423,7 @@ class TestStaleCandidateIsProjected:
                 "3": {"endsAt": None, "anchorNext": now + 2 * 86400 + 3600, "tier": TIERS[tiers2]},
             },
         ).start()
+        patch.object(h.switcher, "paid_now_slots", return_value={"1", "2", "3"}).start()
         _probing({})
         active = {
             "no_five_hour": True,
@@ -461,6 +462,14 @@ class TestStaleCandidateIsProjected:
         })
         assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
         assert h.active_number() == 2
+
+    def test_a_lapsed_account_with_a_stale_reading_is_never_room(self, temp_home):
+        h, entries = self._setup(temp_home)
+        patch.object(h.switcher, "paid_now_slots", return_value={"1"}).start()
+        usage = h.engine._decision_usage(entries, "1")
+        assert usage["2"] is None and usage["3"] is None
+        assert h.tick_with_entries(entries) is not TickOutcome.SWITCHED
+        assert h.active_number() == 1
 
     def test_a_stale_spent_week_is_still_never_a_target(self, temp_home):
         from tests.test_autoswitch import _iso_at
