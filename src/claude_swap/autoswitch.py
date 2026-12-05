@@ -3074,11 +3074,17 @@ class AutoSwitchEngine:
         now = None
         self._projected = set()
         perish = None
+        getter = getattr(self.switcher, "paid_now_slots", None)
+        paid = getter() if callable(getter) else set()
+        if not isinstance(paid, (set, frozenset)):
+            paid = set()
         for num, entry in entries.items():
             if num == current or usage.get(num) is not None:
                 continue
             if entry.consecutive_failures <= 0:
                 continue  # merely overdue, not failing: stays unknown
+            if num not in paid:
+                continue  # lapsed / unconfirmed plan: a stale reading is never room
             good = entry.last_good
             if not isinstance(good, dict):
                 continue
