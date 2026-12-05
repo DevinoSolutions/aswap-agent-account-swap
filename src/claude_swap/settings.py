@@ -133,7 +133,7 @@ class UiSettings:
     view: str = "combined"
     # ``aswap list`` order: "slot" (account number) or "priority" (the order
     # auto prefers switch targets, most preferred first).
-    list_order: str = "slot"
+    list_order: str = "priority"
 
 
 @dataclass(frozen=True)
