@@ -12,10 +12,12 @@ from claude_swap import edge, gate
 from claude_swap.autoswitch import (
     ENDGAME_TICK_MAX_S,
     ENDGAME_TICK_MIN_S,
+    AllExhaustedEvent,
     LIMIT_GUARD_S,
     NoSwitchEvent,
     SwitchEvent,
     TickOutcome,
+    weekly_spent,
 )
 from tests.test_autoswitch import EngineHarness, _usage
 
@@ -58,6 +60,11 @@ class FakeGate:
 
 def _full(pct7: float = 100.0, pct5: float = 10.0) -> dict:
     return {"five_hour": {"pct": pct5}, "seven_day": {"pct": pct7}}
+
+
+def _five_full() -> dict:
+    """5-hour window spent, weekly quota plentiful: back within hours."""
+    return {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 50.0}}
 
 
 def _probing(answers: dict[str, tuple[str, float]]) -> FakeGate:
@@ -281,7 +288,9 @@ class TestFullCandidates:
             "sk-3": ("allowed_warning", 99.0),
         })
         with caplog.at_level(logging.INFO, logger="claude-swap"):
-            outcome = h.tick_with_usage({"1": _full(), "2": _full(), "3": _full()})
+            outcome = h.tick_with_usage(
+                {"1": _five_full(), "2": _five_full(), "3": _five_full()}
+            )
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
         assert sorted(fake.calls) == ["sk-2", "sk-3", "sk-live"]
@@ -291,7 +300,11 @@ class TestFullCandidates:
     def test_ranked_behind_measured_headroom_and_not_probed_then(self, temp_home):
         h = _harness(temp_home, threshold=99.9)
         fake = _probing({"sk-live": ("rejected", 100.0), "sk-3": ("allowed_warning", 99.0)})
-        outcome = h.tick_with_usage({"1": _full(), "2": _full(99.0), "3": _full()})
+        outcome = h.tick_with_usage({
+            "1": _five_full(),
+            "2": {"five_hour": {"pct": 99.0}, "seven_day": {"pct": 50.0}},
+            "3": _five_full(),
+        })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 2
         assert fake.calls == ["sk-live"]  # 2 has a real point; 3 needs no probe
@@ -335,6 +348,60 @@ class TestFullCandidates:
                  "2": _usage(50), "3": _usage(60)}
         h.tick_with_usage(usage)
         assert fake.calls == []
+
+
+class TestSpentWeeklyIsNeverRoom:
+    """Desktop 2026-12-05: accounts 21/2/7 all had their weekly limit used up;
+    an open gate lifted each endpoint 100% to 99.5% and auto swapped between
+    them every 20 s to 5 min."""
+
+    def test_open_gate_on_a_spent_week_is_not_a_target(self, temp_home):
+        h = _harness(temp_home, threshold=99.9)
+        _probing({
+            "sk-live": ("rejected", 100.0),
+            "sk-2": ("allowed_warning", 99.0),
+            "sk-3": ("allowed_warning", 99.0),
+        })
+        outcome = h.tick_with_usage({"1": _full(), "2": _full(), "3": _full()})
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+        assert not [e for e in h.events if isinstance(e, SwitchEvent)]
+
+    def test_spent_week_losers_do_not_trade_places_and_log_once(self, temp_home):
+        h = _harness(temp_home, threshold=99.9)
+        _probing({
+            "sk-live": ("rejected", 100.0),
+            "sk-1": ("rejected", 100.0),
+            "sk-2": ("allowed_warning", 99.0),
+            "sk-3": ("allowed_warning", 99.0),
+        })
+        usage = {"1": _full(), "2": _full(), "3": _full()}
+        for _ in range(15):
+            h.tick_with_usage(usage)
+            h.clock.advance(60)
+        assert h.active_number() == 1
+        assert not [e for e in h.events if isinstance(e, SwitchEvent)]
+        assert len([e for e in h.events if isinstance(e, AllExhaustedEvent)]) == 1
+
+    def test_a_candidate_with_real_weekly_room_still_wins(self, temp_home):
+        h = _harness(temp_home, threshold=99.9)
+        _probing({"sk-live": ("rejected", 100.0), "sk-2": ("allowed_warning", 99.0)})
+        outcome = h.tick_with_usage({"1": _full(), "2": _full(), "3": _usage(60)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_week_that_has_rolled_over_is_room_again(self, temp_home):
+        from tests.test_autoswitch import _iso_at
+
+        h = _harness(temp_home, threshold=99.9)
+        _probing({"sk-live": ("rejected", 100.0)})
+        past = _iso_at(h.clock.now - 60)
+        stale = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 100.0, "resets_at": past}}
+        assert not weekly_spent(stale, h.clock.now)
+        assert weekly_spent(_full(99.0), h.clock.now)
+        assert weekly_spent(_full(100.0), h.clock.now)
+        assert not weekly_spent(_full(98.0), h.clock.now)
+        assert not weekly_spent(_five_full(), h.clock.now)
 
 
 class TestRunwayRule:

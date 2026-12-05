@@ -998,6 +998,50 @@ class TestAutoCommand:
         assert self._run([], temp_home) == 0
         assert self.FakeEngine.instances  # loop path constructed the engine
 
+    @pytest.mark.parametrize("flags", [[], ["--at-login"]])
+    def test_a_second_loop_exits_while_one_holds_the_lock(self, temp_home, flags, capsys):
+        # Desktop 2026-12-02..05: an at-login daemon and a plain `aswap auto`
+        # ran together for three days.
+        from claude_swap.locking import AUTO_LOCK_FILENAME, acquire_single_instance
+        from claude_swap.paths import get_backup_root
+
+        backup = get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        holder = acquire_single_instance(backup / AUTO_LOCK_FILENAME)
+        assert holder is not None
+        try:
+            with patch("claude_swap.autoswitch.AutoSwitchEngine", self.FakeEngine),                  patch("os.geteuid", return_value=1000, create=True),                  patch.object(sys, "argv", ["claude-swap", "auto", *flags]):
+                cli.main()  # returns: no SystemExit, no engine
+        finally:
+            holder.release()
+        assert not self.FakeEngine.instances
+        if not flags:  # --at-login is also turned away earlier by startOnLogin=off
+            assert "already running" in capsys.readouterr().out
+
+    def test_loop_releases_the_lock_when_it_ends(self, temp_home):
+        from claude_swap.locking import AUTO_LOCK_FILENAME, acquire_single_instance
+        from claude_swap.paths import get_backup_root
+
+        assert self._run([], temp_home) == 0
+        again = acquire_single_instance(get_backup_root() / AUTO_LOCK_FILENAME)
+        assert again is not None
+        again.release()
+
+    def test_once_and_dry_run_ignore_the_lock(self, temp_home):
+        from claude_swap.autoswitch import TickOutcome
+        from claude_swap.locking import AUTO_LOCK_FILENAME, acquire_single_instance
+        from claude_swap.paths import get_backup_root
+
+        backup = get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        holder = acquire_single_instance(backup / AUTO_LOCK_FILENAME)
+        try:
+            self.FakeEngine.tick_outcome = TickOutcome.SWITCHED
+            assert self._run(["--once"], temp_home) == 0
+            assert self._run(["--once", "--dry-run"], temp_home) == 0
+        finally:
+            holder.release()
+
     def test_flags_override_settings_json(self, temp_home):
         from claude_swap.paths import get_backup_root
 
