@@ -2517,6 +2517,22 @@ class ClaudeAccountSwitcher:
                 asked.add((num, dropped))  # once per drop, even if the read fails
                 self._billing.expire(identities[num])
 
+    def paid_now_slots(self) -> set[str]:
+        """Slots whose cached billing confirms a plan that is paid now (never
+        networks). Lapsed, cancelled-and-ended, never-read: not in the set."""
+        try:
+            identities = {str(i[0]): (i[1], i[3] or "") for i in self._build_accounts_info()}
+            out = set()
+            for num, rec in self._billing.records(identities).items():
+                if not rec or rec.get("subscriptionStatus") is None:
+                    continue
+                if not has_no_plan(billing_view(rec)):
+                    out.add(num)
+            return out
+        except Exception:
+            self._logger.debug("paid-now lookup failed", exc_info=True)
+            return set()
+
     def _slot_tier(self, num: str, email: str, org_uuid: str) -> str | None:
         """The slot's rate-limit tier: profile (billing cache), else credentials."""
         try:
