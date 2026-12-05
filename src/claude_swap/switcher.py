@@ -2931,10 +2931,14 @@ class ClaudeAccountSwitcher:
         nums = [str(i[0]) for i in accounts_info]
         perish = self.perish_inputs()
         now = time.time()
+        paid = self.paid_now_slots()
+        # Same rule as auto (_decision_usage): only a plan billing confirms is
+        # read forward; any other account's stale reading is never room.
         usage = {
             n: (
                 projected_usage(entries[n].last_good, (perish.get(n) or {}).get("tier"), now)
-                if entries[n].sentinel is None and isinstance(entries[n].last_good, dict)
+                if n in paid and entries[n].sentinel is None
+                and isinstance(entries[n].last_good, dict)
                 else None
             )
             for n in nums

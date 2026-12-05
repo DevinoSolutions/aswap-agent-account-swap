@@ -185,3 +185,23 @@ class TestOwnerOrder:
         h.tick_with_usage(usage)
         moved = next(e for e in h.events if isinstance(e, SwitchEvent))
         assert str(moved.to_ref["number"]) == shown[1]
+
+
+def test_list_never_shows_a_lapsed_account_as_next(temp_home):
+    from unittest.mock import patch
+    from tests.test_autoswitch import EngineHarness
+
+    h = EngineHarness(temp_home)
+    for i in (1, 2, 3):
+        h.seed(i, f"{chr(96 + i)}@example.com")
+    h.make_live("a@example.com", 1)
+    info = h.switcher._build_accounts_info()
+    from claude_swap.models import UsageEntry
+
+    stale = {"five_hour": {"pct": 90.0, "resets_at": "1970-01-02T00:00:00+00:00"},
+             "seven_day": {"pct": 90.0, "resets_at": "1970-01-02T00:00:00+00:00"}}
+    entries = {str(i[0]): UsageEntry(last_good=stale, fetched_at=1.0, age_s=9e5) for i in info}
+    with patch.object(h.switcher, "paid_now_slots", return_value={"1", "2"}):
+        out = dict(h.switcher.switch_priority_ranked(info, entries, {"3": {"subscriptionStatus": "canceled"}}))
+    assert out["3"] == "lapsed"
+    assert out["2"] == "next" and out["1"] == "active"
