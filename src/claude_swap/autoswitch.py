@@ -1162,6 +1162,34 @@ def _every_account_above_threshold(
     return all((100.0 - h) >= threshold for h in measured)
 
 
+def weekly_spent(usage: dict | str | None, now: float) -> bool:
+    """The account's weekly (7-day) window is used up, known or estimated.
+
+    True from ``edge.LAST_POINT_PCT`` (99%), the point where the last-point
+    exit rule makes the active account leave, so an account that would be left
+    at once is never a place to go. That covers an endpoint reading of 100%
+    that an open gate lifted to ``gate.OPEN_HEADROOM`` (the 99.5% the log
+    shows: an estimate half a point from empty, never room). A window whose
+    reset has passed has rolled over and is not spent. Per-model windows and
+    the 5-hour window are not read: those return within hours, a week does
+    not.
+    """
+    if not isinstance(usage, dict):
+        return False
+    for key in ("seven_day", "weekly"):
+        window = usage.get(key)
+        if not isinstance(window, dict):
+            continue
+        pct = window.get("pct")
+        if not isinstance(pct, (int, float)) or pct < edge.LAST_POINT_PCT:
+            continue
+        ts = _parse_reset_ts(window.get("resets_at"))
+        if ts is not None and ts <= now:
+            continue
+        return True
+    return False
+
+
 def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
 
@@ -1269,6 +1297,9 @@ class AutoSwitchEngine:
         self._edge_deadline: float | None = None
         self._edge_forced = False
         self._edge_logged: tuple | None = None
+        # (active, earliest reset) of the last "all exhausted" verdict, so a
+        # standing verdict is logged once rather than on every pass.
+        self._exhausted_logged: tuple | None = None
         # One-shot typo guard for ``autoswitch.model``: resolved (and possibly
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
@@ -2338,7 +2369,8 @@ class AutoSwitchEngine:
             # need the at-limit escape — so those keep the normal cadence.
             candidate_headrooms = [headroom.get(n) for n in oauth_candidates]
             truly_exhausted = all(
-                h is not None and h <= 0 for h in candidate_headrooms
+                h is not None and (h <= 0 or weekly_spent(usage.get(n), decided_now))
+                for n, h in zip(oauth_candidates, candidate_headrooms)
             )
             if not truly_exhausted:
                 self._emit(
@@ -2356,6 +2388,13 @@ class AutoSwitchEngine:
             earliest = self._earliest_recovery(usage)
             if earliest is not None:
                 self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
+            reset_at = (
+                earliest.isoformat().replace("+00:00", "Z") if earliest else None
+            )
+            note = (current, reset_at)
+            if note == self._exhausted_logged:
+                return TickOutcome.BLOCKED  # same verdict as last pass: said once
+            self._exhausted_logged = note
             self._emit(
                 AllExhaustedEvent(
                     earliest_reset_at=(
@@ -2367,6 +2406,7 @@ class AutoSwitchEngine:
             )
             return TickOutcome.BLOCKED
 
+        self._exhausted_logged = None  # a way out exists: say it again if it closes
         # -- freshen + switch ----------------------------------------------
         # The departure snapshot of the account we are leaving, taken from the
         # SAME `usage`/`headroom` the ranking just decided on — for
@@ -3289,6 +3329,12 @@ class AutoSwitchEngine:
             any_known = True          # it EXISTS and is readable either way
             if h <= 0:
                 continue  # itself at its limit — never a target
+            if weekly_spent(usage.get(num), now):
+                # Weekly quota used up (an open gate's 99.5% included): it
+                # returns in days and the last-point rule would leave it at
+                # once. Moving there traded two spent accounts back and forth
+                # every few minutes (desktop 2026-12-05).
+                continue
             if num == no_return:
                 continue  # the account we just left; see _no_return_account
             reset_ts = (

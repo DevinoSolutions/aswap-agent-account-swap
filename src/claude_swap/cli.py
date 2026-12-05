@@ -1136,6 +1136,7 @@ restart; a setting given as a flag keeps its flag value until restart.
     args = parser.parse_args(argv)
 
     from claude_swap import login_start
+    from claude_swap.locking import AUTO_LOCK_FILENAME, acquire_single_instance
     from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import cli_overrides, load_settings, merged_with_cli
@@ -1156,6 +1157,7 @@ restart; a setting given as a flag keeps its flag value until restart.
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
 
+    instance_lock = None
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         if sys.platform != "win32":
@@ -1170,6 +1172,20 @@ restart; a setting given as a flag keeps its flag value until restart.
             )
             if reason:
                 print(dimmed(reason))
+                return
+        if not (args.once or args.dry_run):
+            # One loop per profile. The login entry's heartbeat check above is
+            # advisory and only covers --at-login; a plain `aswap auto` started
+            # beside a running daemon doubled every decision and tripped the
+            # usage endpoint's rate budget (desktop, 2026-12-02..05). The lock
+            # dies with its holder, so a crash never blocks the next start.
+            # A second instance exits rather than takes over: the running one
+            # holds the burn history and last-point clock a restart would lose.
+            instance_lock = acquire_single_instance(
+                switcher.backup_dir / AUTO_LOCK_FILENAME
+            )
+            if instance_lock is None:
+                print(dimmed("another aswap auto is already running; not starting a second"))
                 return
         if settings.start_on_login and not (args.once or args.dry_run):
             # Keeps the entry pointing at this install after an upgrade or move.
@@ -1220,6 +1236,9 @@ restart; a setting given as a flag keeps its flag value until restart.
             file=sys.stderr if args.json else sys.stdout,
         )
         sys.exit(130)
+    finally:
+        if instance_lock is not None:
+            instance_lock.release()
 
 
 def _warmup_command(argv: list[str]) -> None:

@@ -160,3 +160,42 @@ class TestFileLockConcurrency:
 
         assert result is True
         lock.release()
+
+
+def _hold_then_die(path: str, ready) -> None:
+    import os
+
+    from claude_swap.locking import acquire_single_instance
+
+    lock = acquire_single_instance(Path(path))
+    if lock is not None:
+        ready.set()
+    os._exit(0)  # a crash: no release, no cleanup
+
+
+class TestSingleInstance:
+    def test_second_taker_is_refused_until_release(self, tmp_path: Path):
+        from claude_swap.locking import acquire_single_instance
+
+        path = tmp_path / ".auto.lock"
+        first = acquire_single_instance(path)
+        assert first is not None
+        assert acquire_single_instance(path) is None
+        first.release()
+        again = acquire_single_instance(path)
+        assert again is not None
+        again.release()
+
+    def test_a_crashed_holder_does_not_block_the_next_start(self, tmp_path: Path):
+        from claude_swap.locking import acquire_single_instance
+
+        path = tmp_path / ".auto.lock"
+        ctx = multiprocessing.get_context("spawn")
+        ready = ctx.Event()
+        proc = ctx.Process(target=_hold_then_die, args=(str(path), ready))
+        proc.start()
+        assert ready.wait(timeout=30)
+        proc.join(timeout=30)
+        taken = acquire_single_instance(path)
+        assert taken is not None
+        taken.release()

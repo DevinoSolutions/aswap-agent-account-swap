@@ -81,3 +81,19 @@ class FileLock:
 
     def __exit__(self, *args) -> None:
         self.release()
+
+
+AUTO_LOCK_FILENAME = ".auto.lock"
+
+
+def acquire_single_instance(lock_path: Path) -> FileLock | None:
+    """Take the one-per-profile lock ``aswap auto`` runs under, or None.
+
+    None means a live process already holds it. The lock is an OS file lock
+    (``msvcrt.locking`` / ``fcntl.flock``) tied to the holder's open handle, so
+    the OS drops it when the holder exits or crashes: there is no stale lock
+    file to clean up and no pid to probe for liveness. Not retried: the caller
+    exits rather than wait for a daemon that runs until stopped.
+    """
+    lock = FileLock(lock_path, timeout=0.0)
+    return lock if lock.acquire() else None
