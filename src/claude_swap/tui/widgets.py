@@ -256,7 +256,7 @@ def account_card_text(
     tag: str | None = None,
     now: float | None = None,
     palette: Palette = Palette.DARK,
-    rank: int | None = None,
+    rank: int | str | None = None,
 ) -> Text:
     """The full account card: header line + per-window bar rows."""
     now = now if now is not None else time.time()
@@ -423,10 +423,12 @@ def _append_account_mark(text: Text, acc: AccountSnapshot) -> None:
         text.append(f"{mark} ")
 
 
-def _number_label(acc: AccountSnapshot, rank: int | None) -> str:
+def _number_label(acc: AccountSnapshot, rank: int | str | None) -> str:
     """Row prefix: the slot, or ``" 3. acc #17  "`` when rows are ranked."""
     if rank is None:
         return f"{acc.number:>2}  "
+    if isinstance(rank, str):
+        return f"{rank}  "
     return f"{rank:>2}. acc #{acc.number:<2}  "
 
 
@@ -435,7 +437,7 @@ def mini_account_text(
     now: float,
     *,
     palette: Palette = Palette.DARK,
-    rank: int | None = None,
+    rank: int | str | None = None,
 ) -> Text:
     """One minimized line for an inactive account.
 
@@ -631,8 +633,15 @@ class AccountsPanel(Static):
                 continue
 
             blocks: list[Text] = []
+            next_n = 0
             for i, acc in enumerate(snap.accounts, 1):
                 rank = i if snap.ranked else None
+                if snap.ranked and snap.groups:
+                    from claude_swap.switcher import rank_label
+
+                    group = snap.groups.get(acc.number, "")
+                    next_n += group == "next"
+                    rank = rank_label(group, acc.number, next_n)
                 if acc.is_active:
                     blocks.append(
                         account_card_text(

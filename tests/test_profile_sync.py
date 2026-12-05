@@ -786,6 +786,9 @@ class TestNeedsLogin:
             "claude_swap.oauth.try_fetch_usage_for_account",
             return_value=oauth.UsageOutcome({"five_hour": {"pct": 1.0}}),
         ), patch.object(switcher, "_read_credentials", return_value=""):
+            from claude_swap.settings import set_setting
+
+            set_setting(switcher.backup_dir, "ui.listOrder", "slot")
             switcher.list_accounts()
 
         out = capsys.readouterr().out

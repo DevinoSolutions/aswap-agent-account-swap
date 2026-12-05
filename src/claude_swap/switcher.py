@@ -464,6 +464,31 @@ def _sweep_legacy_keyring(usernames: list[str], removed_items: list[str]) -> Non
         pass  # keyring unavailable — nothing to clean up
 
 
+def rank_label(group: str, num: str, next_n: int | None) -> str:
+    """``next 1: acc #7`` / ``active: acc #3`` / ``spent: acc #9`` ... : the
+    list's position prefix. The account number stays visible: commands take it."""
+    word = {"active": "active", "next": f"next {next_n}", "spent": "no room",
+            "unknown": "unread", "unusable": "held out", "lapsed": "no plan"}.get(group, group)
+    return f"{word}: acc #{num}"
+
+
+def next_up_text(ranked: list[tuple[str, str]], entries: dict, strategy: str) -> str | None:
+    """One line: where auto goes when the active account runs out."""
+    first = next((n for n, g in ranked if g == "next"), None)
+    if first is None:
+        return "Next up: none (no other account has room)"
+    good = entries[first].last_good if first in entries else None
+    why = ""
+    if isinstance(good, dict):
+        week = good.get("seven_day") if isinstance(good.get("seven_day"), dict) else {}
+        pct = week.get("pct")
+        if strategy == "consume-first" and week.get("resets_at"):
+            why = f"weekly quota resets {week['resets_at'][:16].replace('T', ' ')} UTC"
+        elif isinstance(pct, (int, float)):
+            why = f"7d {pct:.0f}% used"
+    return f"Next up: acc #{first}" + (f" ({why})" if why else "")
+
+
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
@@ -2423,17 +2448,18 @@ class ClaudeAccountSwitcher:
         from claude_swap.settings import load_ui_settings
 
         ranked = load_ui_settings(self.backup_dir).list_order == "priority"
+        groups: dict[str, str] = {}
         if ranked:
-            position = {
-                num: i
-                for i, num in enumerate(self.switch_priority_order(accounts_info, entries))
-            }
+            order = self.switch_priority_ranked(accounts_info, entries, billing)
+            position = {num: i for i, (num, _g) in enumerate(order)}
+            groups = dict(order)
             accounts.sort(key=lambda acc: position[acc.number])
         return AccountsSnapshot(
             active_number=active_number,
             accounts=tuple(accounts),
             taken_at=self._usage_store.clock(),
             ranked=ranked,
+            groups=groups,
         )
 
     def _billing_views(
@@ -2870,19 +2896,34 @@ class ClaudeAccountSwitcher:
         self._poll_inputs_cache = (mtime, inputs)
         return inputs
 
-    def switch_priority_order(self, accounts_info: list, entries: dict) -> list[str]:
+    def switch_priority_order(
+        self, accounts_info: list, entries: dict, billing: dict | None = None
+    ) -> list[str]:
         """Slots in auto's preference order as a switch target (``ui.listOrder
         priority``), from the same settings, usage and billing auto reads."""
-        from claude_swap.autoswitch import priority_order, tier_capacity
+        return [n for n, _ in self.switch_priority_ranked(accounts_info, entries, billing)]
+
+    def switch_priority_ranked(
+        self, accounts_info: list, entries: dict, billing: dict | None = None
+    ) -> list[tuple[str, str]]:
+        """``(slot, group)`` in auto's order (see ``autoswitch.priority_ranked``)."""
+        from claude_swap.autoswitch import priority_ranked, projected_usage, tier_capacity
         from claude_swap.settings import parse_priority
 
         settings = load_settings(self.backup_dir)
         models = parse_model_names(settings.model)
         nums = [str(i[0]) for i in accounts_info]
+        perish = self.perish_inputs()
+        now = time.time()
         usage = {
-            n: (entries[n].last_good if entries[n].sentinel is None else None)
+            n: (
+                projected_usage(entries[n].last_good, (perish.get(n) or {}).get("tier"), now)
+                if entries[n].sentinel is None and isinstance(entries[n].last_good, dict)
+                else None
+            )
             for n in nums
         }
+        lapsed = {n for n in nums if has_no_plan((billing or {}).get(n))}
         switchable = set(self.switchable_account_numbers())
         unusable = {
             n for n in nums
@@ -2894,9 +2935,11 @@ class ClaudeAccountSwitcher:
             num for name in parse_priority(settings.priority)
             if (num := name if name in nums else by_email.get(name.lower())) is not None
         ]
-        perish = self.perish_inputs()
-        return priority_order(
+        active = next((str(i[0]) for i in accounts_info if i[4]), None)
+        return priority_ranked(
             nums,
+            active=active,
+            lapsed=lapsed,
             consume_first=settings.strategy == "consume-first",
             usage=usage,
             headroom={n: oauth.account_headroom(usage[n], models) for n in nums},
@@ -2905,7 +2948,7 @@ class ClaudeAccountSwitcher:
             priority=priority,
             threshold=settings.threshold,
             unusable=unusable,
-            now=time.time(),
+            now=now,
         )
 
     def switchable_account_numbers(self) -> list[str]:
@@ -7585,19 +7628,29 @@ class ClaudeAccountSwitcher:
         from claude_swap.settings import load_ui_settings
 
         by_priority = load_ui_settings(self.backup_dir).list_order == "priority"
+        groups: dict[str, str] = {}
         if by_priority:
-            order = self.switch_priority_order(accounts_info, entries)
-            position = {num: i for i, num in enumerate(order)}
+            ranked_groups = self.switch_priority_ranked(accounts_info, entries, billing)
+            groups = dict(ranked_groups)
+            position = {num: i for i, (num, _g) in enumerate(ranked_groups)}
             accounts_info = sorted(accounts_info, key=lambda info: position[str(info[0])])
             print(bolded("Accounts:") + " " + dimmed(
-                f"(auto's switch priority, {load_settings(self.backup_dir).strategy}: "
-                "first = preferred)"
+                f"(auto's switch order, {load_settings(self.backup_dir).strategy})"
             ))
+            up = next_up_text(ranked_groups, entries, load_settings(self.backup_dir).strategy)
+            if up:
+                print(accent(up))
         else:
             print(bolded("Accounts:"))
         placement = self._placement_line()
         if placement:
             print(placement)
+        next_n: dict[str, int] = {}
+        if by_priority:
+            next_n = {
+                n: k
+                for k, n in enumerate((n for n, g in ranked_groups if g == "next"), 1)
+            }
         for i, (num, email, org_name, org_uuid, is_active, _, alias) in enumerate(accounts_info):
             tag = self._get_display_tag(email, org_name, org_uuid)
             label = f"{accent(alias)} ({email})" if alias else email
@@ -7611,7 +7664,11 @@ class ClaudeAccountSwitcher:
                 markers += f" {yellowed('(needs login)')}"
             if str(num) in cvp_nums:
                 markers += f" {accent(cvp_mod.CVP_LABEL)}"
-            slot = f"{i + 1:>2}. acc #{num}" if by_priority else f"{num}"
+            slot = (
+                rank_label(groups[str(num)], str(num), next_n.get(str(num)))
+                if by_priority
+                else f"{num}"
+            )
             mark = account_mark(billing.get(str(num)))
             if mark:
                 label = f"{mark} {label}"

@@ -111,3 +111,77 @@ class TestNoFiveHourAccountsWait:
         assert _drain_order_ts(perish, "20", usage, NOW) < NOW
         # The real time is untouched for everything that is not ordering.
         assert _perishable_ts(perish, "20", usage, NOW) == NOW + 5 * self.HOUR
+
+
+class TestOwnerOrder:
+    """Owner 2026-12-05: active first, then the next-up accounts in auto's
+    order, then paid accounts with no room (soonest back first), then the
+    lapsed at the very bottom."""
+
+    def _ranked(self, usage, headroom, **kw):
+        from claude_swap.autoswitch import priority_ranked
+
+        return priority_ranked(
+            list(usage), consume_first=True, usage=usage, headroom=headroom,
+            perish=kw.pop("perish", {}), caps={}, priority=[], threshold=90.0,
+            unusable=kw.pop("unusable", set()), now=NOW, **kw,
+        )
+
+    def test_groups_in_order(self):
+        soon, later = NOW + 2 * DAY, NOW + 4 * DAY
+        usage = {
+            "1": {"no_five_hour": True, "seven_day": {"pct": 24.0}},
+            "2": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 10.0}},
+            "3": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 30.0}},
+            "4": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 100.0}},
+            "5": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 99.5}},
+            "6": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0}},
+        }
+        headroom = {"1": 76.0, "2": 90.0, "3": 70.0, "4": 0.0, "5": 0.5, "6": 100.0}
+        perish = {
+            "2": {"anchorNext": NOW + DAY}, "3": {"anchorNext": NOW + 3 * DAY},
+            "4": {"anchorNext": later}, "5": {"anchorNext": soon},
+        }
+        usage["4"]["seven_day"]["resets_at"] = "1970-01-06T00:00:00+00:00"
+        out = self._ranked(usage, headroom, active="1", lapsed={"6"}, perish=perish)
+        assert [n for n, _ in out][:3] == ["1", "2", "3"]
+        assert [g for _, g in out] == [
+            "active", "next", "next", "spent", "spent", "lapsed",
+        ]
+        assert [n for n, _ in out][-1] == "6"
+        assert {n for n, g in out if g == "spent"} == {"4", "5"}
+
+    def test_a_weekly_spent_account_is_never_next_even_with_headroom_credit(self):
+        usage = {
+            "1": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 10.0}},
+            "2": {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 100.0}},
+        }
+        out = self._ranked(usage, {"1": 90.0, "2": 0.5})
+        assert out == [("1", "next"), ("2", "spent")]
+
+    def test_the_active_account_stays_first_even_when_spent(self):
+        usage = {n: {"seven_day": {"pct": 100.0}} for n in "12"}
+        usage["2"] = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 5.0}}
+        out = self._ranked(usage, {"1": 0.0, "2": 95.0}, active="1")
+        assert out == [("1", "active"), ("2", "next")]
+
+    def test_the_first_next_is_where_auto_goes(self, temp_home):
+        from tests.test_autoswitch import EngineHarness, _usage
+        from claude_swap.autoswitch import SwitchEvent, priority_order
+
+        h = EngineHarness(temp_home, threshold=90.0, strategy="consume-first")
+        for i in range(1, 5):
+            h.seed(i, f"{chr(96 + i)}@example.com")
+        h.make_live("a@example.com", 1)
+        usage = {"1": _usage(100), "2": _usage(97), "3": _usage(40), "4": _usage(20)}
+        from claude_swap import oauth
+
+        headroom = {n: oauth.account_headroom(v) for n, v in usage.items()}
+        shown = priority_order(
+            list(usage), consume_first=True, usage=usage, headroom=headroom,
+            perish={}, caps={}, priority=[], threshold=90.0, unusable=set(),
+            now=h.clock.now, active="1",
+        )
+        h.tick_with_usage(usage)
+        moved = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert str(moved.to_ref["number"]) == shown[1]

@@ -1060,7 +1060,16 @@ def strategy_key(
     return (-headroom * cap,)
 
 
-def priority_order(
+# Where an account sits in the ordered list (see ``priority_ranked``).
+GROUP_ACTIVE = "active"
+GROUP_NEXT = "next"
+GROUP_SPENT = "spent"      # paid, but no room now: ordered by return time
+GROUP_UNKNOWN = "unknown"
+GROUP_UNUSABLE = "unusable"
+GROUP_LAPSED = "lapsed"    # no paid plan: the very bottom
+
+
+def priority_ranked(
     nums: Sequence[str],
     *,
     consume_first: bool,
@@ -1072,37 +1081,59 @@ def priority_order(
     threshold: float,
     unusable: set[str],
     now: float,
-) -> list[str]:
-    """Every account, most preferred switch target first (for display).
+    active: str | None = None,
+    lapsed: frozenset[str] | set[str] = frozenset(),
+) -> list[tuple[str, str]]:
+    """``(account, group)`` for every account, in the order auto will use them.
 
-    The ``autoswitch.priority`` accounts with room come first, in their
-    order; then accounts below the threshold by the strategy's key; then
-    those at or over it or in their last point (auto lands there only when
-    nothing better is left), at their limit, unreadable, and unusable
-    (disabled, API key). Slot order
-    breaks ties. It ranks on the strategy alone: a tick's runway and
-    no-return rules can still pass over the first entry.
+    The active account first; then the accounts auto would move to, in the
+    ranking ``_rank_candidates`` applies (``autoswitch.priority`` first, then
+    the strategy's key with ``_drain_order_ts``'s 16 h weekly-only rule; a
+    last point is only an escape); then paid accounts with no room (weekly
+    spent per ``weekly_spent``, or at the limit), soonest back first; then
+    unreadable and unusable ones; accounts with no paid plan at the very
+    bottom. Slot order breaks ties.
     """
     rank = {n: i for i, n in enumerate(priority)}
 
     def key(num: str) -> tuple:
         h = headroom.get(num)
+        if num == active:
+            return (0, GROUP_ACTIVE)
+        if num in lapsed:
+            return (7, GROUP_LAPSED)
         if num in unusable:
-            return (5,)
+            return (6, GROUP_UNUSABLE)
         if h is None:
-            return (4,)
-        if h <= 0:
-            return (3,)
+            return (5, GROUP_UNKNOWN)
+        if h <= 0 or weekly_spent(usage.get(num), now):
+            return (
+                4, GROUP_SPENT,
+                _binding_recovery_ts(usage.get(num), (), now) if h <= 0
+                else _seven_day_reset_ts(usage.get(num), now) or float("inf"),
+            )
         if num in rank:
-            return (0, rank[num])
+            return (1, GROUP_NEXT, 0, rank[num])
         perish_ts = _drain_order_ts(perish, num, usage.get(num), now) if consume_first else None
         # A last point cannot be timed (edge.py): auto takes one only as an
         # escape, after every account with real room.
         last_point = h <= 100.0 - edge.LAST_POINT_PCT
         tier = 1 if (100.0 - h) < threshold and not last_point else 2
-        return (tier, *strategy_key(consume_first, perish_ts, h, caps.get(num, DEFAULT_CAPACITY)))
+        return (
+            1, GROUP_NEXT, tier,
+            *strategy_key(consume_first, perish_ts, h, caps.get(num, DEFAULT_CAPACITY)),
+        )
 
-    return sorted(nums, key=key)
+    keyed = {n: key(n) for n in nums}
+    ordered = sorted(nums, key=lambda n: keyed[n][:1] + keyed[n][2:])
+    return [(n, keyed[n][1]) for n in ordered]
+
+
+def priority_order(nums: Sequence[str], **kw) -> list[str]:
+    """Every account, most preferred switch target first (for display); see
+    ``priority_ranked``. It ranks on the strategy alone: a tick's runway and
+    no-return rules can still pass over the first entry."""
+    return [n for n, _ in priority_ranked(nums, **kw)]
 
 
 def _binding_recovery_ts(
@@ -1221,6 +1252,18 @@ def project_last_good(
             w["pct"] = 0.0
             w.pop("resets_at", None)
     return out
+
+
+def projected_usage(good: dict, tier: object, now: float) -> dict:
+    """A stale ``last_good`` as ranking reads it: see ``project_last_good``.
+    A weekly-only reading on an account now holding a 5-hour plan (5x, pro)
+    came from another plan and counts as 0% (each plan keeps its own count)."""
+    from claude_swap.weekly_anchor import normalize_tier
+
+    changed = bool(good.get("no_five_hour")) and normalize_tier(tier) in (
+        "max_5x", "pro",
+    )
+    return project_last_good(good, now, plan_changed=changed)
 
 
 def _ref(number: str, email: str) -> dict:
@@ -3085,14 +3128,9 @@ class AutoSwitchEngine:
             if perish is None:
                 perish = self._perish_inputs(None)
             tier = (perish.get(num) or {}).get("tier")
-            from claude_swap.weekly_anchor import normalize_tier
-
-            changed = bool(good.get("no_five_hour")) and normalize_tier(tier) in (
-                "max_5x", "pro",
-            )
             if now is None:
                 now = self.clock()
-            projected = project_last_good(good, now, plan_changed=changed)
+            projected = projected_usage(good, tier, now)
             if oauth.relevant_windows(projected, self._models):
                 usage[num] = projected
                 self._projected.add(num)

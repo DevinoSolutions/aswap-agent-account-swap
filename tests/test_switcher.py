@@ -43,6 +43,14 @@ def _raise_locked(*args, **kwargs):
     raise KeychainError("locked")
 
 
+
+def _set_slot_order(switcher) -> None:
+    """These tests read the plain slot-numbered list (ui.listOrder slot)."""
+    from claude_swap.settings import set_setting
+
+    set_setting(switcher.backup_dir, "ui.listOrder", "slot")
+
+
 class TestEmailValidation:
     """Test email validation."""
 
@@ -1059,6 +1067,7 @@ class TestListAccountsUsage:
         with patch.object(switcher, "_read_credentials", return_value=active_creds), \
              patch.object(switcher, "_read_account_credentials", return_value=backup_creds), \
              patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)):
+            _set_slot_order(switcher)
             switcher.list_accounts()
 
         output = capsys.readouterr().out
@@ -4533,7 +4542,7 @@ class TestUpgradeMigration:
 
         data = switcher._get_sequence_data()
         assert len(data["accounts"]) == 2
-        assert "auto" not in capsys.readouterr().out.lower()
+        assert "auto" not in capsys.readouterr().out.lower().replace("auto's switch order", "")
 
 
 # ── --slot option for add_account ──────────────────────────────────────────────
@@ -8721,6 +8730,7 @@ class TestDisableEnableAccount:
 
         with patch.object(s, "_read_credentials", return_value=""), \
              patch.object(s, "_read_account_credentials", return_value=""):
+            _set_slot_order(s)
             s.list_accounts()
 
         out = capsys.readouterr().out

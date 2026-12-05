@@ -166,6 +166,8 @@ class AccountsSnapshot:
     # True when ``accounts`` is in auto's switch priority (ui.listOrder
     # priority): views number the rows and label slots "acc #N".
     ranked: bool = False
+    # slot -> group (autoswitch.GROUP_*) when ``ranked``
+    groups: dict = field(default_factory=dict)
 
 
 @dataclass

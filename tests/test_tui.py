@@ -2805,9 +2805,10 @@ class TestAccountsSnapshot:
         }
         switcher._write_json(switcher.sequence_file, data)
         monkeypatch.setattr(
-            switcher, "switch_priority_order", lambda info, entries: ["3", "1", "2"]
+            switcher, "switch_priority_ranked", lambda info, entries, billing=None: [("3", "next"), ("1", "active"), ("2", "next")]
         )
 
+        set_setting(switcher.backup_dir, "ui.listOrder", "slot")
         assert [a.number for a in switcher.accounts_snapshot(fetch=set()).accounts] == ["1", "2", "3"]
         set_setting(switcher.backup_dir, "ui.listOrder", "priority")
         snap = switcher.accounts_snapshot(fetch=set())
