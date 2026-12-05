@@ -2943,7 +2943,19 @@ class ClaudeAccountSwitcher:
             )
             for n in nums
         }
-        lapsed = {n for n in nums if has_no_plan((billing or {}).get(n))}
+        # Lapsed: billing says no plan, or the plan is unconfirmed and usage
+        # is refused (403) or was never read: never "next", always at the bottom.
+        lapsed = {
+            n for n in nums
+            if has_no_plan((billing or {}).get(n))
+            or (
+                n not in paid
+                and (
+                    getattr(entries[n], "last_error", None) == "http-403"
+                    or entries[n].last_good is None
+                )
+            )
+        }
         switchable = set(self.switchable_account_numbers())
         unusable = {
             n for n in nums

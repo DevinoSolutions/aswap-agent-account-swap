@@ -204,4 +204,8 @@ def test_list_never_shows_a_lapsed_account_as_next(temp_home):
     with patch.object(h.switcher, "paid_now_slots", return_value={"1", "2"}):
         out = dict(h.switcher.switch_priority_ranked(info, entries, {"3": {"subscriptionStatus": "canceled"}}))
     assert out["3"] == "lapsed"
+    entries["2"] = UsageEntry(last_good=None, last_error="http-403")
+    with patch.object(h.switcher, "paid_now_slots", return_value={"1"}):
+        out2 = dict(h.switcher.switch_priority_ranked(info, entries, {}))
+    assert out2["2"] == "lapsed"
     assert out["2"] == "next" and out["1"] == "active"
