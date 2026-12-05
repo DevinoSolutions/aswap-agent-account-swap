@@ -1734,3 +1734,13 @@ class TestResetDrop:
         assert reset_drop(self._u(40), self._u(55)) == []
         assert reset_drop(self._u(40), self._u(39)) == []  # rounding wobble
         assert reset_drop(None, self._u(5)) == []
+
+
+def test_a_403_waits_an_hour_not_the_ten_minute_cap():
+    # No subscription: nothing to learn until it is paid again (the billing
+    # hook clears the backoff then). Lapsed accounts were re-asked every 10 min.
+    assert usage_store._failure_backoff_s(1, None, rate_limited=False, forbidden=True) == (
+        usage_store.FORBIDDEN_BACKOFF_S
+    )
+    assert usage_store.FORBIDDEN_BACKOFF_S > usage_store.BACKOFF_CAP_S
+    assert usage_store._failure_backoff_s(1, None, rate_limited=False) < usage_store.BACKOFF_CAP_S

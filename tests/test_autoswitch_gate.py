@@ -404,6 +404,87 @@ class TestSpentWeeklyIsNeverRoom:
         assert not weekly_spent(_five_full(), h.clock.now)
 
 
+class TestStaleCandidateIsProjected:
+    """Desktop 2026-12-05: two 5x accounts re-bought after a lapse sat in 429
+    backoff; their last good readings were too old to trust, so they ranked as
+    unknown and auto stayed on a 20x weekly-only account for hours."""
+
+    def _setup(self, temp_home, tiers2="5x", good=None, active_pct=24.0):
+        from datetime import timedelta
+        from tests.test_autoswitch import UsageEntry, _iso_at
+
+        h = _harness(temp_home, n=3, threshold=99, strategy="consume-first")
+        now = h.clock.now
+        patch.object(
+            h.switcher, "perish_inputs",
+            return_value={
+                "1": {"endsAt": None, "anchorNext": now + 3 * 86400, "tier": TIERS["20x"]},
+                "2": {"endsAt": None, "anchorNext": now + 2 * 86400, "tier": TIERS[tiers2]},
+                "3": {"endsAt": None, "anchorNext": now + 2 * 86400 + 3600, "tier": TIERS[tiers2]},
+            },
+        ).start()
+        _probing({})
+        active = {
+            "no_five_hour": True,
+            "seven_day": {"pct": active_pct, "resets_at": _iso_at(now + 3 * 86400)},
+        }
+        old = good or {
+            "five_hour": {"pct": 40.0, "resets_at": _iso_at(now - 20000)},
+            "seven_day": {"pct": 80.0, "resets_at": _iso_at(now - 10000)},
+        }
+
+        def stale():
+            return UsageEntry(
+                last_good=old, fetched_at=now - 10000, age_s=20 * 86400.0,
+                consecutive_failures=3, last_error="http-429",
+                backoff_until=now + 3600,
+            )
+
+        entries = {
+            "1": UsageEntry(last_good=active, fetched_at=now, age_s=0.0),
+            "2": stale(), "3": stale(),
+        }
+        return h, entries
+
+    def test_a_rolled_over_stale_reading_counts_as_zero(self, temp_home):
+        h, entries = self._setup(temp_home)
+        out = h.tick_with_entries(entries)
+        assert out is TickOutcome.SWITCHED, [(e.kind, getattr(e,'reason',None), getattr(e,'detail',None)) for e in h.events][-4:]
+        assert h.active_number() == 2
+
+    def test_a_reading_from_the_other_plan_counts_as_zero(self, temp_home):
+        from tests.test_autoswitch import _iso_at
+
+        h, entries = self._setup(temp_home, good={
+            "no_five_hour": True,
+            "seven_day": {"pct": 90.0, "resets_at": _iso_at(1.3e6 + 5 * 86400)},
+        })
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_a_stale_spent_week_is_still_never_a_target(self, temp_home):
+        from tests.test_autoswitch import _iso_at
+
+        h, entries = self._setup(temp_home, good={
+            "five_hour": {"pct": 10.0, "resets_at": _iso_at(1.3e6)},
+            "seven_day": {"pct": 99.5, "resets_at": _iso_at(1.3e6 + 5 * 86400)},
+        })
+        assert h.tick_with_entries(entries) is not TickOutcome.SWITCHED
+        assert h.active_number() == 1
+
+    def test_a_running_window_keeps_its_stale_reading(self, temp_home):
+        from tests.test_autoswitch import _iso_at
+
+        h, entries = self._setup(temp_home, good={
+            "five_hour": {"pct": 10.0, "resets_at": _iso_at(1.0e6)},
+            "seven_day": {"pct": 95.0, "resets_at": _iso_at(1.3e6 + 5 * 86400)},
+        })
+        # 95% stays (a lower bound) so it is not 0%; the 2nd is no better than 3rd
+        usage = h.engine._decision_usage(entries, "1")
+        assert usage["2"]["seven_day"]["pct"] == 95.0
+        assert usage["2"]["five_hour"]["pct"] == 0.0
+
+
 class TestRunwayRule:
     def test_limit_guard_does_not_ping_pong_between_spent_accounts(self, temp_home):
         """2026-10-27 desktop: 1 -> 14 -> 23 -> 1 every 10-60 s, each move

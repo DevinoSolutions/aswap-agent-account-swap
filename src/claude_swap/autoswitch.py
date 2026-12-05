@@ -1190,6 +1190,39 @@ def weekly_spent(usage: dict | str | None, now: float) -> bool:
     return False
 
 
+def project_last_good(
+    last_good: dict, now: float, *, plan_changed: bool = False
+) -> dict:
+    """A stale ``last_good`` read forward to ``now`` (a copy).
+
+    A window whose ``resets_at`` has passed has rolled over: 0% used, reset
+    time unknown until a fresh read. A window still running keeps its reading,
+    a lower bound (usage only rises inside a window). ``plan_changed`` (the
+    reading came from another plan than the account holds now, e.g. before a
+    lapse and a re-subscribe) means each plan keeps its own count and the
+    reading says nothing about this one: every window counts as 0%.
+    """
+    out = dict(last_good)
+    if plan_changed:
+        out.pop("no_five_hour", None)
+    scoped = out.get("scoped")
+    if isinstance(scoped, list):
+        out["scoped"] = [dict(w) if isinstance(w, dict) else w for w in scoped]
+    for key in ("five_hour", "seven_day", "weekly"):
+        if isinstance(out.get(key), dict):
+            out[key] = dict(out[key])
+    for w in [out.get(k) for k in ("five_hour", "seven_day", "weekly")] + (
+        out["scoped"] if isinstance(scoped, list) else []
+    ):
+        if not isinstance(w, dict) or not isinstance(w.get("pct"), (int, float)):
+            continue
+        ts = _parse_reset_ts(w.get("resets_at"))
+        if plan_changed or (ts is not None and ts <= now):
+            w["pct"] = 0.0
+            w.pop("resets_at", None)
+    return out
+
+
 def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
 
@@ -1300,6 +1333,7 @@ class AutoSwitchEngine:
         # (active, earliest reset) of the last "all exhausted" verdict, so a
         # standing verdict is logged once rather than on every pass.
         self._exhausted_logged: tuple | None = None
+        self._projected: set[str] = set()  # candidates ranked on a projected reading
         # One-shot typo guard for ``autoswitch.model``: resolved (and possibly
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
@@ -2183,7 +2217,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, priority_target}
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries, current)
             headroom = self._apply_gates(current, usage, self._collected_at)
             active_headroom = headroom.get(current)
             decided_now = self.clock()
@@ -2237,7 +2271,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries, current)
             headroom = self._apply_gates(current, usage, self._collected_at)
             active_headroom = headroom.get(current)
             decided_now = self.clock()
@@ -2426,7 +2460,13 @@ class AutoSwitchEngine:
                 # is opportunistic, not an escape — never act on stale data
                 # or slide to a worse-ranked target; hold and retry next tick.
                 entry = entries.get(num)
-                if entry is None or not entry.fresh(self.clock()):
+                if (
+                    entry is not None
+                    and num in self._projected
+                    and entry.consecutive_failures > 0
+                ):
+                    pass  # the server refuses fresher data: the projection stands
+                elif entry is None or not entry.fresh(self.clock()):
                     self._emit(
                         NoSwitchEvent(
                             reason="stale-usage",
@@ -3021,6 +3061,42 @@ class AutoSwitchEngine:
             _binding_recovery_ts(usage.get(barred), self._models, now)
             < was - RECOVERY_HYSTERESIS_S
         )
+
+    def _decision_usage(
+        self, entries: dict, current: str
+    ) -> dict[str, dict | str | None]:
+        """Per-account decision values. A candidate whose latest fetch failed
+        (429 backoff, timeout) and whose reading is too old to trust is ranked
+        on its last good reading read forward (``project_last_good``), not
+        dropped as unknown; the active account keeps the strict rule (unknown
+        usage there starts the failover count)."""
+        usage = {num: entry.decision_value() for num, entry in entries.items()}
+        now = None
+        self._projected = set()
+        perish = None
+        for num, entry in entries.items():
+            if num == current or usage.get(num) is not None:
+                continue
+            if entry.consecutive_failures <= 0:
+                continue  # merely overdue, not failing: stays unknown
+            good = entry.last_good
+            if not isinstance(good, dict):
+                continue
+            if perish is None:
+                perish = self._perish_inputs(None)
+            tier = (perish.get(num) or {}).get("tier")
+            from claude_swap.weekly_anchor import normalize_tier
+
+            changed = bool(good.get("no_five_hour")) and normalize_tier(tier) in (
+                "max_5x", "pro",
+            )
+            if now is None:
+                now = self.clock()
+            projected = project_last_good(good, now, plan_changed=changed)
+            if oauth.relevant_windows(projected, self._models):
+                usage[num] = projected
+                self._projected.add(num)
+        return usage
 
     def _perish_inputs(self, now: float | None) -> dict[str, dict]:
         """Slot -> {endsAt, anchorNext, tier} from local files; {} on any failure."""
@@ -3782,7 +3858,7 @@ class AutoSwitchEngine:
             # nomination preserves a valid future plan under the store lock.
             scheduled=not stale_candidate_plan,
         )
-        usage = {num: entry.decision_value() for num, entry in entries.items()}
+        usage = self._decision_usage(entries, current)
         self._overlay_live(current, usage, live, now)
 
         active_value = usage.get(current)
@@ -3843,7 +3919,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries, current)
             self._overlay_live(current, usage, live, now)
 
         self._live_check(current, active_pre, entries.get(current), live)

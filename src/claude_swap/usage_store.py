@@ -178,6 +178,11 @@ BACKOFF_CAP_S = scaled(600.0)
 # The curve already saturates at BACKOFF_CAP_S by shift 5, so any cap above
 # that is behaviour-preserving.
 BACKOFF_MAX_SHIFT = 32
+# An HTTP 403 means no active subscription: nothing changes until the account
+# is paid again, and the billing hook (``clear_backoff``) lifts the backoff the
+# moment it is. Re-asking every BACKOFF_CAP_S wasted ~1 call a minute across the
+# desktop's lapsed accounts (2026-12-05) from the same budget the paid ones need.
+FORBIDDEN_BACKOFF_S = scaled(3600.0)
 
 # The usage endpoint enforces a request budget on non-first-party
 # User-Agents (proven 2026-07-11: an idle token, polling alone trips it;
@@ -592,8 +597,11 @@ def _failure_backoff_s(
     retry_after_s: float | None,
     *,
     rate_limited: bool = True,
+    forbidden: bool = False,
 ) -> float:
     """Seconds to stay in backoff after a failed fetch."""
+    if forbidden:
+        return FORBIDDEN_BACKOFF_S
     computed = min(
         BACKOFF_BASE_S * (2 ** min(max(0, consecutive_failures - 1), BACKOFF_MAX_SHIFT)),
         BACKOFF_CAP_S,
@@ -1197,6 +1205,7 @@ class UsageStore:
                     failures,
                     rec.retry_after_s,
                     rate_limited=rec.error == "http-429",
+                    forbidden=rec.error == "http-403",
                 )
                 # Only a permanent-auth failure advances the dead-token count; a
                 # transient error (429/timeout) leaves it as-is — it is no
