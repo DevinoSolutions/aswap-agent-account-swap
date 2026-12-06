@@ -40,6 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from claude_swap import endpoints, statedb
+from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.locking import FileLock
 from claude_swap.settings import atomic_write_json
 
@@ -57,6 +58,10 @@ _UA = (
 
 class BillingSessionError(Exception):
     """Base for claude.ai session problems."""
+
+
+class BrowserStartError(BillingSessionError, ClaudeSwitchError):
+    """The login browser could not be started (one line for the user, no traceback)."""
 
 
 class SessionExpired(BillingSessionError):
@@ -904,6 +909,104 @@ async def _nd_cookies(browser) -> list[dict]:
     ]
 
 
+def _norm_path(value: str) -> str:
+    return os.path.normcase(os.path.normpath(value.strip().strip('"')))
+
+
+def _process_commandlines() -> list[tuple[int, str]]:
+    """``(pid, command line)`` of every process; ``[]`` when it cannot be listed."""
+    try:
+        if sys.platform == "win32":
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | "
+                 "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
+                capture_output=True, text=True, timeout=30,
+            ).stdout
+        else:
+            out = subprocess.run(
+                ["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=15
+            ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1) if sys.platform != "win32" else line.split("	", 1)
+        if len(parts) == 2 and parts[0].strip().isdigit():
+            rows.append((int(parts[0]), parts[1]))
+    return rows
+
+
+def browsers_on_profile(profile: Path, processes=None) -> list[int]:
+    """PIDs of browsers whose ``--user-data-dir`` is exactly this aswap profile.
+
+    Only the aswap backup browser dir is ever matched: the owner's normal
+    Chrome (its own user-data-dir) never is."""
+    target = _norm_path(str(profile))
+    pids = []
+    for pid, cmd in (_process_commandlines() if processes is None else processes):
+        if pid == os.getpid():
+            continue
+        m = re.search(r'--user-data-dir(?:=|\s+)("[^"]+"|\S+)', cmd)
+        if m and _norm_path(m.group(1)) == target:
+            pids.append(pid)
+    return pids
+
+
+def _kill_pids(pids: list[int]) -> None:
+    for pid in pids:
+        try:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                               capture_output=True, timeout=30)
+            else:
+                import signal
+
+                os.kill(pid, signal.SIGKILL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def free_profile(profile: Path, account: str) -> None:
+    """Close any browser still holding this aswap profile, or raise one line.
+
+    Chrome started on a profile that is already open hands off to that
+    instance and exits, so nodriver can never attach (a leftover from an
+    earlier login is the usual cause)."""
+    pids = browsers_on_profile(profile)
+    if not pids:
+        return
+    _kill_pids(pids)
+    for _ in range(20):
+        time.sleep(0.25)
+        if not browsers_on_profile(profile):
+            return
+    raise BrowserStartError(
+        f"a browser for {account} is already open; close it and retry"
+    )
+
+
+async def start_browser(profile: Path, exe, account: str):
+    """``nodriver.start`` on an aswap profile, with the profile freed first and
+    any start failure turned into a one-line ``BrowserStartError``."""
+    import nodriver
+
+    free_profile(profile, account)
+    try:
+        return await nodriver.start(
+            user_data_dir=str(profile),
+            browser_executable_path=str(exe),
+            browser_args=["--no-first-run", "--no-default-browser-check"],
+        )
+    except BrowserStartError:
+        raise
+    except Exception as e:
+        raise BrowserStartError(
+            f"could not start the browser for {account}: {type(e).__name__}; "
+            "close any browser window for that account and retry"
+        ) from None
+
+
 async def _nd_open_signed_in(root: Path, email: str, session_key: str, chrome: str | None):
     import nodriver
     from nodriver import cdp
@@ -911,11 +1014,7 @@ async def _nd_open_signed_in(root: Path, email: str, session_key: str, chrome: s
     exe = find_chrome(chrome)
     profile = profile_dir(root, email)
     profile.mkdir(parents=True, exist_ok=True)
-    browser = await nodriver.start(
-        user_data_dir=str(profile),
-        browser_executable_path=str(exe),
-        browser_args=["--no-first-run", "--no-default-browser-check"],
-    )
+    browser = await start_browser(profile, exe, email)
     cookie = cdp.network.CookieParam(
         name="sessionKey", value=session_key, domain=".claude.ai", path="/",
         secure=True, http_only=True, same_site=cdp.network.CookieSameSite.LAX,
@@ -1363,11 +1462,7 @@ async def _nd_capture_session(
     profile = site.profile(root, email)
     profile.mkdir(parents=True, exist_ok=True)
 
-    browser = await nodriver.start(
-        user_data_dir=str(profile),
-        browser_executable_path=str(exe),
-        browser_args=["--no-first-run", "--no-default-browser-check"],
-    )
+    browser = await start_browser(profile, exe, email)
     tab = await browser.get(site.login_url())
     if strict:
         out(f"Signing in to {site.name} as {email} hands-free (up to {int(timeout_s)}s)...")
@@ -1471,11 +1566,7 @@ async def _nd_capture_any_session(
     profile = profile_dir(root, email_hint or "_aswap_login")
     profile.mkdir(parents=True, exist_ok=True)
 
-    browser = await nodriver.start(
-        user_data_dir=str(profile),
-        browser_executable_path=str(exe),
-        browser_args=["--no-first-run", "--no-default-browser-check"],
-    )
+    browser = await start_browser(profile, exe, email_hint or "any account")
     tab = await browser.get(f"{CLAUDE}/login")
     label = email_hint or "any account"
     out(f"Sign in to claude.ai as {label} in the window that opened (waiting {int(timeout_s)}s)...")

@@ -1066,6 +1066,7 @@ GROUP_NEXT = "next"
 GROUP_SPENT = "spent"      # paid, but no room now: ordered by return time
 GROUP_UNKNOWN = "unknown"
 GROUP_UNUSABLE = "unusable"
+GROUP_RELOGIN = "relogin"  # login dead: never next, beside unread
 GROUP_LAPSED = "lapsed"    # no paid plan: the very bottom
 
 
@@ -1083,6 +1084,7 @@ def priority_ranked(
     now: float,
     active: str | None = None,
     lapsed: frozenset[str] | set[str] = frozenset(),
+    relogin: frozenset[str] | set[str] = frozenset(),
 ) -> list[tuple[str, str]]:
     """``(account, group)`` for every account, in the order auto will use them.
 
@@ -1102,6 +1104,8 @@ def priority_ranked(
             return (0, GROUP_ACTIVE)
         if num in lapsed:
             return (7, GROUP_LAPSED)
+        if num in relogin:
+            return (5, GROUP_RELOGIN)
         if num in unusable:
             return (6, GROUP_UNUSABLE)
         if h is None:
