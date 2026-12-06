@@ -1266,6 +1266,30 @@ def projected_usage(good: dict, tier: object, now: float) -> dict:
     return project_last_good(good, now, plan_changed=changed)
 
 
+def reading_rolled_over(good: dict, tier: object, now: float) -> bool:
+    """Whether every window of a stored reading has ended by ``now``, or the
+    reading came from another plan (see ``projected_usage``): read forward it
+    is 0% used everywhere, not a stale guess at a running window."""
+    from claude_swap.weekly_anchor import normalize_tier
+
+    if bool(good.get("no_five_hour")) and normalize_tier(tier) in ("max_5x", "pro"):
+        return True
+    seen = False
+    for key in ("five_hour", "seven_day", "weekly"):
+        w = good.get(key)
+        if not isinstance(w, dict) or not isinstance(w.get("pct"), (int, float)):
+            continue
+        seen = True
+        ts = _parse_reset_ts(w.get("resets_at"))
+        if ts is None:
+            if w["pct"] > 0:
+                return False  # a running window with no reset time
+            continue  # a window that never started: 0% either way
+        if ts > now:
+            return False
+    return seen
+
+
 def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
 
@@ -1377,6 +1401,8 @@ class AutoSwitchEngine:
         # standing verdict is logged once rather than on every pass.
         self._exhausted_logged: tuple | None = None
         self._projected: set[str] = set()  # candidates ranked on a projected reading
+        self._rolled: set[str] = set()  # ... projected from windows that all ended
+        self._lapsed: set[str] = set()  # candidates with no paid plan (never targets)
         # One-shot typo guard for ``autoswitch.model``: resolved (and possibly
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
@@ -2101,6 +2127,8 @@ class AutoSwitchEngine:
             num
             for num in self.switcher.switchable_account_numbers()
             if num != current and num not in quarantined
+            # No paid plan: never a target, whatever its stored reading says.
+            and num not in self._lapsed
         ]
         oauth_candidates = [
             n for n in candidates if self.switcher.account_kind_for(n) != "api_key"
@@ -2506,9 +2534,11 @@ class AutoSwitchEngine:
                 if (
                     entry is not None
                     and num in self._projected
-                    and entry.consecutive_failures > 0
+                    and (entry.consecutive_failures > 0 or num in self._rolled)
                 ):
-                    pass  # the server refuses fresher data: the projection stands
+                    # The server refuses fresher data, or the reading is from
+                    # windows that all ended: the projection stands.
+                    pass
                 elif entry is None or not entry.fresh(self.clock()):
                     self._emit(
                         NoSwitchEvent(
@@ -3112,10 +3142,22 @@ class AutoSwitchEngine:
         (429 backoff, timeout) and whose reading is too old to trust is ranked
         on its last good reading read forward (``project_last_good``), not
         dropped as unknown; the active account keeps the strict rule (unknown
-        usage there starts the failover count)."""
+        usage there starts the failover count). So is one that is merely
+        overdue when that reading is wholly from windows that have ended (or
+        from another plan): it reads 0%, e.g. an account just bought again
+        after a lapse, before its first read on the new plan.
+
+        A candidate the billing cache says has no paid plan (``lapsed_slots``)
+        and that has had no successful read since is never room, whatever its
+        stored reading says (``self._lapsed``); a successful read after the
+        cache was written is a plan the cache has not caught up with."""
         usage = {num: entry.decision_value() for num, entry in entries.items()}
         now = None
         self._projected = set()
+        self._rolled = set()
+        self._lapsed = self._lapsed_slots(entries, current)
+        for num in self._lapsed:
+            usage[num] = None
         perish = None
         getter = getattr(self.switcher, "paid_now_slots", None)
         paid = getter() if callable(getter) else set()
@@ -3124,8 +3166,6 @@ class AutoSwitchEngine:
         for num, entry in entries.items():
             if num == current or usage.get(num) is not None:
                 continue
-            if entry.consecutive_failures <= 0:
-                continue  # merely overdue, not failing: stays unknown
             if num not in paid:
                 continue  # lapsed / unconfirmed plan: a stale reading is never room
             good = entry.last_good
@@ -3136,11 +3176,38 @@ class AutoSwitchEngine:
             tier = (perish.get(num) or {}).get("tier")
             if now is None:
                 now = self.clock()
+            rolled = reading_rolled_over(good, tier, now)
+            if entry.consecutive_failures <= 0 and not rolled:
+                continue  # merely overdue, not failing: stays unknown
             projected = projected_usage(good, tier, now)
             if oauth.relevant_windows(projected, self._models):
                 usage[num] = projected
                 self._projected.add(num)
+                if rolled:
+                    self._rolled.add(num)
         return usage
+
+    def _lapsed_slots(self, entries: dict, current: str) -> set[str]:
+        """Candidates with no paid plan per the billing cache and no
+        successful usage read since the cache said so."""
+        getter = getattr(self.switcher, "lapsed_slots", None)
+        try:
+            since = getter() if callable(getter) else {}
+        except Exception:
+            _logger.debug("lapsed lookup failed", exc_info=True)
+            since = {}
+        if not isinstance(since, dict):
+            return set()
+        out = set()
+        for num, at in since.items():
+            if num == current:
+                continue
+            entry = entries.get(num)
+            fetched = getattr(entry, "fetched_at", None)
+            if isinstance(fetched, (int, float)) and isinstance(at, (int, float)) and fetched > at:
+                continue  # read fine after the cache said lapsed: paid again
+            out.add(num)
+        return out
 
     def _perish_inputs(self, now: float | None) -> dict[str, dict]:
         """Slot -> {endsAt, anchorNext, tier} from local files; {} on any failure."""

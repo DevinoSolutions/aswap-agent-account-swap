@@ -7144,6 +7144,10 @@ class TestConsumeFirstEndingFirst:
 
     def _harness(self, temp_home: Path) -> EngineHarness:
         h = EngineHarness(temp_home, strategy="consume-first")
+        # Billing reads the same clock as the engine: the 2024 period ends
+        # below are in the future of the harness clock, not past (a past end
+        # is a lapsed plan, never a target).
+        h.switcher._billing.clock = h.clock
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com")
         h.seed(3, "c@example.com")
