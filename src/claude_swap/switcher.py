@@ -468,7 +468,7 @@ def rank_label(group: str, num: str, next_n: int | None) -> str:
     """``next 1: acc #7`` / ``active: acc #3`` / ``spent: acc #9`` ... : the
     list's position prefix. The account number stays visible: commands take it."""
     word = {"active": "active", "next": f"next {next_n}", "spent": "no room",
-            "unknown": "unread", "unusable": "held out", "lapsed": "no plan"}.get(group, group)
+            "unknown": "unread", "relogin": "needs login", "unusable": "held out", "lapsed": "no plan"}.get(group, group)
     return f"{word}: acc #{num}"
 
 
@@ -3005,14 +3005,18 @@ class ClaudeAccountSwitcher:
         }
         # Lapsed: billing says no plan, or the plan is unconfirmed and usage
         # is refused (403) or was never read: never "next", always at the bottom.
-        lapsed = no_plan | {
+        relogin = {
+            n for n in nums
+            if entries[n].sentinel == USAGE_RELOGIN_REQUIRED and n not in no_plan
+        }
+        lapsed = (no_plan | {
             n for n in nums
             if n not in paid
             and (
                 getattr(entries[n], "last_error", None) == "http-403"
                 or entries[n].last_good is None
             )
-        }
+        }) - relogin
         switchable = set(self.switchable_account_numbers())
         unusable = {
             n for n in nums
@@ -3029,6 +3033,7 @@ class ClaudeAccountSwitcher:
             nums,
             active=active,
             lapsed=lapsed,
+            relogin=relogin,
             consume_first=settings.strategy == "consume-first",
             usage=usage,
             headroom={n: oauth.account_headroom(usage[n], models) for n in nums},
@@ -3088,6 +3093,18 @@ class ClaudeAccountSwitcher:
                 "picks the login up automatically."
             )
         return "Log in with Claude Code (/login), then run: aswap add"
+
+    def _login_is_dead(self, data: dict, num: str) -> bool:
+        """The slot's login cannot work: waiting for a re-login, or its refresh
+        token is dead (the "re-login needed" state)."""
+        if self._needs_login_from_data(data, num):
+            return True
+        try:
+            acc = data["accounts"][num]
+            identity = {num: (acc.get("email", ""), acc.get("organizationUuid") or "")}
+            return self._usage_store.entries(identity)[num].token_dead()
+        except Exception:
+            return False
 
     def is_account_needs_login(self, account_num: str) -> bool:
         """Whether a slot is waiting for its owner to log in again."""
@@ -8602,6 +8619,14 @@ class ClaudeAccountSwitcher:
             self._check_expected(data, target_account, expect)
         if target_account not in data.get("accounts", {}):
             raise AccountNotFoundError(f"Account-{target_account} does not exist")
+
+        if not force and expect is None and self._login_is_dead(data, target_account):
+            email = data["accounts"][target_account].get("email", "")
+            raise SwitchError(
+                f"Account-{target_account} ({email}) needs a new login; switching to it "
+                f"would use a dead credential. Log in with: aswap login {target_account} "
+                f"(or run switch_to --force to switch anyway)"
+            )
 
         # Short-circuit a no-op before mutating (issue #79). A self-switch
         # would first back up the live credentials into the target slot —

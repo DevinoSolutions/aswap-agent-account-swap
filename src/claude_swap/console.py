@@ -515,10 +515,7 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
     base = endpoints.console_base()
     profile = console_site().profile(root, email)
     profile.mkdir(parents=True, exist_ok=True)
-    browser = await nodriver.start(
-        user_data_dir=str(profile), browser_executable_path=str(bs.find_chrome(chrome)),
-        browser_args=["--no-first-run", "--no-default-browser-check"],
-    )
+    browser = await bs.start_browser(profile, bs.find_chrome(chrome), email)
     try:
         await browser.cookies.set_all([cdp.network.CookieParam(
             name="sessionKey", value=session_key, domain=urllib.parse.urlsplit(base).hostname or "",
