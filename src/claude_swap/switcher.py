@@ -2521,17 +2521,58 @@ class ClaudeAccountSwitcher:
         """Slots whose cached billing confirms a plan that is paid now (never
         networks). Lapsed, cancelled-and-ended, never-read: not in the set."""
         try:
-            identities = {str(i[0]): (i[1], i[3] or "") for i in self._build_accounts_info()}
-            out = set()
-            for num, rec in self._billing.records(identities).items():
-                if not rec or rec.get("subscriptionStatus") is None:
-                    continue
-                if not has_no_plan(billing_view(rec)):
-                    out.add(num)
-            return out
+            records = self._billing_records_now()
+            lapsed = self._lapsed_from(records)
+            return {
+                num for num, rec in records.items()
+                if rec and rec.get("subscriptionStatus") is not None and num not in lapsed
+            }
         except Exception:
             self._logger.debug("paid-now lookup failed", exc_info=True)
             return set()
+
+    def lapsed_slots(self) -> dict[str, float]:
+        """Slot -> since when the cached billing says it has no paid plan (never
+        networks): claude.ai says the plan is over (since that reading), or a
+        confirmed cancellation's period has ended (since its end). Auto never
+        moves to these unless a usage read succeeds after that time."""
+        try:
+            return self._lapsed_from(self._billing_records_now())
+        except Exception:
+            self._logger.debug("lapsed lookup failed", exc_info=True)
+            return {}
+
+    def _billing_records_now(self) -> dict[str, dict | None]:
+        identities = {str(i[0]): (i[1], i[3] or "") for i in self._build_accounts_info()}
+        return self._billing.records(identities)
+
+    def _lapsed_from(self, records: dict[str, dict | None]) -> dict[str, float]:
+        from datetime import datetime, timezone
+
+        now = self._billing.clock()
+        out: dict[str, float] = {}
+        for num, rec in records.items():
+            if not rec or rec.get("subscriptionStatus") is None:
+                continue
+            read = rec.get("fetchedAt")
+            read = float(read) if isinstance(read, (int, float)) else 0.0
+            if has_no_plan(billing_view(rec, now)):
+                out[num] = read
+                continue
+            # A confirmed cancellation whose period has passed: until the
+            # profile is re-read the view falls back to a monthly estimate and
+            # would call it renewing.
+            if rec.get("source") == "exact" and rec.get("cancelAtPeriodEnd") is True:
+                try:
+                    end_dt = datetime.fromisoformat(str(rec.get("currentPeriodEnd")))
+                except ValueError:
+                    continue
+                if end_dt.tzinfo is None:
+                    end_dt = end_dt.replace(tzinfo=timezone.utc)
+                end = end_dt.timestamp()
+                if end <= now:
+                    out[num] = end
+        return out
 
     def _slot_tier(self, num: str, email: str, org_uuid: str) -> str | None:
         """The slot's rate-limit tier: profile (billing cache), else credentials."""
@@ -2930,30 +2971,46 @@ class ClaudeAccountSwitcher:
         models = parse_model_names(settings.model)
         nums = [str(i[0]) for i in accounts_info]
         perish = self.perish_inputs()
-        now = time.time()
+        # The usage store's clock: the one the readings were taken on.
+        now = self._usage_store.clock()
         paid = self.paid_now_slots()
-        # Same rule as auto (_decision_usage): only a plan billing confirms is
-        # read forward; any other account's stale reading is never room.
+
+        def read_after(n: str, at: object) -> bool:
+            fetched = getattr(entries[n], "fetched_at", None)
+            return isinstance(fetched, (int, float)) and isinstance(at, (int, float)) and fetched > at
+
+        # Same rules as auto (_decision_usage): billing says no paid plan and
+        # no usage read succeeded since -> never room; a plan billing confirms
+        # is read forward; an unconfirmed one counts only on a trusted read.
+        since = self.lapsed_slots()
+        no_plan = {n for n, at in since.items() if n in nums and not read_after(n, at)} | {
+            # A billing view given by the caller that says the plan is over,
+            # for a slot the cache has no lapse time for: only a trusted read
+            # says otherwise.
+            n for n in nums
+            if n not in since
+            and has_no_plan((billing or {}).get(n))
+            and not isinstance(entries[n].decision_value(), dict)
+        }
         usage = {
             n: (
                 projected_usage(entries[n].last_good, (perish.get(n) or {}).get("tier"), now)
-                if n in paid and entries[n].sentinel is None
+                if n not in no_plan
+                and entries[n].sentinel is None
                 and isinstance(entries[n].last_good, dict)
+                and (n in paid or isinstance(entries[n].decision_value(), dict))
                 else None
             )
             for n in nums
         }
         # Lapsed: billing says no plan, or the plan is unconfirmed and usage
         # is refused (403) or was never read: never "next", always at the bottom.
-        lapsed = {
+        lapsed = no_plan | {
             n for n in nums
-            if has_no_plan((billing or {}).get(n))
-            or (
-                n not in paid
-                and (
-                    getattr(entries[n], "last_error", None) == "http-403"
-                    or entries[n].last_good is None
-                )
+            if n not in paid
+            and (
+                getattr(entries[n], "last_error", None) == "http-403"
+                or entries[n].last_good is None
             )
         }
         switchable = set(self.switchable_account_numbers())
