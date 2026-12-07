@@ -929,6 +929,8 @@ def _process_commandlines() -> list[tuple[int, str]]:
             ).stdout
     except (OSError, subprocess.SubprocessError):
         return []
+    if not out:
+        return []
     rows = []
     for line in out.splitlines():
         parts = line.strip().split(None, 1) if sys.platform != "win32" else line.split("	", 1)
