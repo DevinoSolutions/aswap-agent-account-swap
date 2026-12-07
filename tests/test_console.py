@@ -882,6 +882,7 @@ class TestDpapiEncrypt:
     def test_leftover_migrating_cleaned_on_rerun(self, tmp_path, monkeypatch):
         """An interrupted migration leaves .dpapi.migrating; next run cleans it."""
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        monkeypatch.setattr(cs, "_dpapi_supported", lambda: True)
         leftover = tmp_path / "anthropic-credit-stale.dpapi.migrating"
         leftover.write_text("orphan")
         old_tmp = tmp_path / "orf-old-migrate-tmp.dpapi"
@@ -890,16 +891,19 @@ class TestDpapiEncrypt:
         assert not leftover.exists(), ".dpapi.migrating leftover not cleaned"
         assert not old_tmp.exists(), "-migrate-tmp.dpapi leftover not cleaned"
 
-    def test_temp_file_never_matches_key_globs(self, tmp_path, monkeypatch):
-        """A .dpapi.migrating temp must not match anthropic-credit-*/orf-* globs."""
+    def test_migrating_temp_ignored_when_replace_fails(self, tmp_path, monkeypatch):
+        """If os.replace fails mid-migrate, the .dpapi.migrating file is left
+        but the key-listing globs never match it."""
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
-        temp = tmp_path / "anthropic-credit-x.dpapi.migrating"
-        temp.write_text("mid-migration")
-        globs = ["anthropic-credit-*.dpapi", "orf-*.dpapi"]
-        matched = []
-        for pat in globs:
-            matched.extend(tmp_path.glob(pat))
-        assert temp not in matched, ".dpapi.migrating matched a key glob"
+        monkeypatch.setattr(cs, "_dpapi_supported", lambda: True)
+        real_key = tmp_path / "anthropic-credit-broken.dpapi"
+        real_key.write_bytes(b"\x00\x01raw-protecteddata")
+        orphan = tmp_path / "anthropic-credit-broken.dpapi.migrating"
+        orphan.write_text("mid-migration-crash")
+        results = cs.dpapi_migrate_old_files()
+        names = [n for n, _ in results]
+        assert "anthropic-credit-broken" in names
+        assert "anthropic-credit-broken.dpapi" not in names
 
     def test_refuses_overwrite(self, tmp_path, monkeypatch):
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)

@@ -287,11 +287,11 @@ class TestNestedJwtClaim:
 class TestNullAccountGuard:
     """A workspace entry with 'account': null must not crash."""
 
-    def test_null_account_does_not_crash(self):
+    def test_null_account_does_not_crash_with_id(self):
         sub = {"accounts": [
             {"account": None, "subscription": {"plan_type": "prolite"}},
         ]}
-        assert _extract_plan_from_subscription(sub) == "prolite"
+        assert _extract_plan_from_subscription(sub, account_id="any") == "prolite"
 
     def test_null_account_skipped_for_id_match(self):
         sub = {"accounts": [
