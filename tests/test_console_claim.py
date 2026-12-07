@@ -471,6 +471,7 @@ class _World:
         monkeypatch.setattr(cs, "dpapi_encrypt_key", dpapi_encrypt_key)
         monkeypatch.setattr(cs, "dpapi_decrypt_key", lambda name: self.dpapi[name])
         monkeypatch.setattr(bs, "_http_get", http)
+        monkeypatch.setattr(cs, "_verify_key_works", lambda _key: (True, "HTTP 200"))
 
     def run(self, **kw):
         base = dict(accounts=[], yes=True, dpapi=True, push_proxy=True, no_login=False, chrome=None)
