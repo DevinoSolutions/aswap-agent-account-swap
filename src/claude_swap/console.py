@@ -1532,7 +1532,8 @@ def dpapi_encrypt_key(raw_key: str, name: str) -> Path:
     _DPAPI_DIR.mkdir(parents=True, exist_ok=True)
     escaped_dest = str(dest).replace("'", "''")
     done = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command",
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference = 'Stop'; "
          "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
          "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
          "$plain = [Console]::In.ReadToEnd(); "
@@ -1544,6 +1545,13 @@ def dpapi_encrypt_key(raw_key: str, name: str) -> Path:
     )
     if done.returncode != 0 or not dest.exists():
         raise ConsoleError(f"DPAPI encrypt failed: {done.stderr.strip()}")
+    try:
+        got = dpapi_decrypt_key(dest.stem)
+        if hashlib.sha256(got.encode()).digest() != hashlib.sha256(raw_key.encode()).digest():
+            raise ConsoleError("DPAPI round-trip: decrypted key does not match")
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
     _restrict_to_user(dest)
     return dest
 
@@ -1882,11 +1890,17 @@ def _dpapi_supported() -> bool:
 
 
 def dpapi_decrypt_key(name: str) -> str:
-    """The key ``dpapi_encrypt_key`` stored under ``name``. Never print it."""
+    """The key ``dpapi_encrypt_key`` stored under ``name``. Never print it.
+
+    Reads the ConvertFrom-SecureString hex format first (the current format).
+    Falls back to raw ProtectedData.Unprotect for old files written before
+    the hex-format fix (PR #79).
+    """
     dest = _DPAPI_DIR / f"{name}.dpapi"
     escaped = str(dest).replace("'", "''")
     done = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command",
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference = 'Stop'; "
          "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
          "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
          f"$ss = (Get-Content '{escaped}' -Raw).Trim() | ConvertTo-SecureString; "
@@ -1896,9 +1910,77 @@ def dpapi_decrypt_key(name: str) -> str:
         capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     raw = done.stdout.strip()
-    if done.returncode != 0 or not raw:
-        raise ConsoleError(f"cannot read {dest} (DPAPI)")
-    return raw
+    if done.returncode == 0 and raw:
+        return raw
+    raw = _dpapi_decrypt_raw_protecteddata(dest)
+    if raw:
+        return raw
+    raise ConsoleError(f"cannot read {dest} (DPAPI)")
+
+
+def _dpapi_decrypt_raw_protecteddata(dest: Path) -> str | None:
+    """Fall back to raw ProtectedData.Unprotect for old-format DPAPI files."""
+    if not dest.exists():
+        return None
+    escaped = str(dest).replace("'", "''")
+    done = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference = 'Stop'; "
+         "Add-Type -AssemblyName System.Security; "
+         f"$raw = [IO.File]::ReadAllBytes('{escaped}'); "
+         "$plain = [Security.Cryptography.ProtectedData]::Unprotect("
+         "$raw, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); "
+         "[Console]::Out.Write([Text.Encoding]::UTF8.GetString($plain))"],
+        capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    raw = done.stdout.strip()
+    return raw if done.returncode == 0 and raw else None
+
+
+def dpapi_migrate_old_files() -> list[tuple[str, bool]]:
+    """Re-encrypt old raw-ProtectedData DPAPI files to the hex format.
+
+    Returns ``[(name, migrated)]`` for each ``anthropic-credit-*.dpapi`` file.
+    Only touches aswap's own key files.
+    """
+    if not _dpapi_supported() or not _DPAPI_DIR.is_dir():
+        return []
+    results = []
+    for path in sorted(_DPAPI_DIR.glob("anthropic-credit-*.dpapi")):
+        name = path.stem
+        done = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'; "
+             "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+             "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+             f"$ss = (Get-Content '{str(path).replace(chr(39), chr(39)*2)}' -Raw).Trim() "
+             "| ConvertTo-SecureString"],
+            capture_output=True, text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if done.returncode == 0:
+            results.append((name, False))
+            continue
+        raw = _dpapi_decrypt_raw_protecteddata(path)
+        if not raw:
+            results.append((name, False))
+            continue
+        bak = path.with_suffix(".dpapi.old")
+        path.rename(bak)
+        try:
+            dpapi_encrypt_key(raw, name)
+            got = dpapi_decrypt_key(name)
+            if got != raw:
+                raise ConsoleError("migration round-trip mismatch")
+            bak.unlink()
+            results.append((name, True))
+        except Exception:
+            if bak.exists():
+                new = _DPAPI_DIR / f"{name}.dpapi"
+                new.unlink(missing_ok=True)
+                bak.rename(new)
+            results.append((name, False))
+    return results
 
 
 def _proxy_admin_key() -> str | None:
