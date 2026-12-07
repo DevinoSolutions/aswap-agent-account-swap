@@ -63,6 +63,46 @@ class TestWaitForCode:
         assert code is None
 
 
+class TestCodeNeverPrinted:
+    """The verification code must never appear in stdout, stderr or log output."""
+
+    def test_wait_for_code_never_prints_the_code(self, capsys):
+        import logging
+        handler = logging.StreamHandler()
+        log = logging.getLogger("claude_swap.console")
+        log.addHandler(handler)
+        try:
+            secret = "948372"
+            source = _FakeSource(secret)
+            code = wait_for_code([source], [set()], timeout_s=5, poll_s=0.01)
+            assert code == secret
+            captured = capsys.readouterr()
+            assert secret not in captured.out
+            assert secret not in captured.err
+        finally:
+            log.removeHandler(handler)
+
+    def test_extract_does_not_log_the_code(self, capsys):
+        secret = "571839"
+        result = extract_verification_code(f"Your code is {secret}.")
+        assert result == secret
+        captured = capsys.readouterr()
+        assert secret not in captured.out
+        assert secret not in captured.err
+
+    def test_message_code_does_not_log_the_code(self, capsys):
+        from email.mime.text import MIMEText
+        secret = "204816"
+        msg = MIMEText(f"Code: {secret}")
+        msg["From"] = "noreply@anthropic.com"
+        msg["Subject"] = "Verify"
+        result = message_code(msg.as_bytes())
+        assert result == secret
+        captured = capsys.readouterr()
+        assert secret not in captured.out
+        assert secret not in captured.err
+
+
 class _FakeSource:
     def __init__(self, code: str | None):
         self._code = code
