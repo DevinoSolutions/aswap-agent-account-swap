@@ -175,17 +175,17 @@ def message_links(raw: bytes, host: str = CLAUDE_AI_HOST) -> list[str]:
     return found
 
 
-_VERIFY_CODE_RE = re.compile(r"\b(\d{6})\b")
+_VERIFY_CODE_RE = re.compile(r"\b(\d{6,8})\b")
 
 
 def extract_verification_code(text: str) -> str | None:
-    """The first 6-digit code in ``text``, or None."""
+    """The first 6-to-8-digit code in ``text``, or None."""
     m = _VERIFY_CODE_RE.search(text)
     return m.group(1) if m else None
 
 
 def message_code(raw: bytes) -> str | None:
-    """The first 6-digit verification code from an Anthropic RFC 822 message."""
+    """The first 6-to-8-digit verification code from an Anthropic RFC 822 message."""
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     for part in msg.walk():
         if part.get_content_maintype() != "text":
