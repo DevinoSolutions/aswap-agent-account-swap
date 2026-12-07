@@ -16,15 +16,25 @@ class TestExtractVerificationCode:
     def test_no_code_returns_none(self):
         assert extract_verification_code("No code here.") is None
 
+    def test_finds_seven_digit_code(self):
+        assert extract_verification_code("Value is 1234567") == "1234567"
+
+    def test_finds_eight_digit_code(self):
+        assert extract_verification_code("Your code is 48291037. Use it now.") == "48291037"
+
     def test_five_digits_not_matched(self):
         assert extract_verification_code("Value is 12345 only") is None
 
-    def test_seven_digits_not_matched(self):
-        assert extract_verification_code("Value is 1234567") is None
+    def test_nine_digits_not_matched(self):
+        assert extract_verification_code("Value is 123456789") is None
 
     def test_embedded_in_html(self):
         html = '<td style="font-size: 32px;">482910</td>'
         assert extract_verification_code(html) == "482910"
+
+    def test_eight_digit_in_html(self):
+        html = '<td style="font-size: 32px;">48291037</td>'
+        assert extract_verification_code(html) == "48291037"
 
 
 class TestMessageCode:
