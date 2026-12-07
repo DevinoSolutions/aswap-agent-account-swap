@@ -509,6 +509,38 @@ def _is_create_request(method: str, url: str) -> bool:
     return method == "POST" and "/api/console/organizations/" in url and url.split("?")[0].endswith("/api_keys")
 
 
+async def _nd_ensure_hcaptcha_token(tab, timeout_s: float = 15.0) -> None:
+    """Generate an hCaptcha token if the page has an invisible hCaptcha widget.
+
+    The Console uses hCaptcha invisible mode: the widget renders hidden and
+    generates a token via ``hcaptcha.execute(widgetId, {async: true})``.
+    In headless or automated browsers the page's own callback chain sometimes
+    does not fire, so this ensures a token is in the hidden textarea before
+    the form is submitted.
+    """
+    import asyncio
+
+    js = (
+        "(async () => {"
+        "  const el = document.querySelector('[data-hcaptcha-widget-id]');"
+        "  if (!el) return 'no_widget';"
+        "  const id = el.getAttribute('data-hcaptcha-widget-id');"
+        "  if (!id || typeof hcaptcha === 'undefined') return 'no_hcaptcha';"
+        "  try {"
+        "    const r = await hcaptcha.execute(id, {async: true});"
+        "    return r && r.response ? String(r.response.length) : '0';"
+        "  } catch (e) { return 'err:' + e.message; }"
+        "})()"
+    )
+    for attempt in range(3):
+        result = await tab.evaluate(f"JSON.stringify(await {js})")
+        result = (result or "").strip('"')
+        if result.isdigit() and int(result) > 100:
+            return
+        await asyncio.sleep(2)
+    # Not fatal: the page may handle it on its own during submit.
+
+
 async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str, other_orgs: set[str],
                          name: str, chrome: str | None, timeout_s: float) -> dict:
     import base64
@@ -589,6 +621,7 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
         except ConsoleError:
             pass  # the identity-federation dialog may not appear on repeat visits
         await _nd_fill(tab, name_field, name)
+        await _nd_ensure_hcaptcha_token(tab)
         await _nd_click(tab, "[role=dialog] button[type=submit]", "Create key", 15)
         try:
             result = await _await_created(tab, post, org_uuid, name, timeout_s)
@@ -641,12 +674,12 @@ async def _handle_email_verification(
     await _nd_click(tab, "button", "Send code", 15)
     print(dimmed("     clicked Send code; waiting for the email"))
 
-    # 3. Wait for the code input field to appear
+    # 3. Wait for the code input field to appear (placeholder is bullet chars)
     for _ in range(15):
         has_input = await tab.evaluate(
             "JSON.stringify(!!document.querySelector("
             "'[role=dialog] input[inputmode=numeric], [role=dialog] input[autocomplete=one-time-code],"
-            " [role=dialog] input[maxlength=\"6\"]'))"
+            " [role=dialog] input[placeholder*=\"•\"]'))"
         )
         if has_input == "true":
             break
@@ -668,7 +701,7 @@ async def _handle_email_verification(
     code_sel = (
         "[role=dialog] input[inputmode=numeric],"
         "[role=dialog] input[autocomplete=one-time-code],"
-        "[role=dialog] input[maxlength='6']"
+        "[role=dialog] input[placeholder*='•']"
     )
     await _nd_fill(tab, code_sel, code)
 
@@ -696,6 +729,10 @@ async def _handle_email_verification(
         pass
     try:
         await _nd_fill(tab, name_field, name)
+    except ConsoleError:
+        pass
+    try:
+        await _nd_ensure_hcaptcha_token(tab)
     except ConsoleError:
         pass
     try:
