@@ -892,18 +892,52 @@ class TestDpapiEncrypt:
         assert not old_tmp.exists(), "-migrate-tmp.dpapi leftover not cleaned"
 
     def test_migrating_temp_ignored_when_replace_fails(self, tmp_path, monkeypatch):
-        """If os.replace fails mid-migrate, the .dpapi.migrating file is left
-        but the key-listing globs never match it."""
+        """os.replace fails mid-migrate: original unchanged, temp cleaned,
+        result is 'failed', and the temp never matches key globs."""
+        from unittest.mock import MagicMock
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
         monkeypatch.setattr(cs, "_dpapi_supported", lambda: True)
+        original_content = b"original-raw-protecteddata"
         real_key = tmp_path / "anthropic-credit-broken.dpapi"
-        real_key.write_bytes(b"\x00\x01raw-protecteddata")
-        orphan = tmp_path / "anthropic-credit-broken.dpapi.migrating"
-        orphan.write_text("mid-migration-crash")
+        real_key.write_bytes(original_content)
+
+        call_count = [0]
+        def fake_subprocess_run(cmd, **kw):
+            call_count[0] += 1
+            m = MagicMock()
+            if call_count[0] == 1:
+                m.returncode = 1
+            elif call_count[0] == 2:
+                m.returncode = 0
+                m.stdout = "decrypted-secret"
+                m.stderr = ""
+            elif call_count[0] == 3:
+                (tmp_path / "anthropic-credit-broken.dpapi.migrating").write_text("hex")
+                m.returncode = 0
+                m.stdout = ""
+                m.stderr = ""
+            elif call_count[0] == 4:
+                m.returncode = 0
+                m.stdout = "decrypted-secret"
+                m.stderr = ""
+            else:
+                m.returncode = 1
+            return m
+
+        monkeypatch.setattr(cs, "_dpapi_decrypt_raw_protecteddata",
+                            lambda p: "decrypted-secret")
+        monkeypatch.setattr("subprocess.run", fake_subprocess_run)
+
+        real_replace = os.replace
+        def failing_replace(src, dst):
+            raise OSError("disk full")
+        monkeypatch.setattr("os.replace", failing_replace)
+
         results = cs.dpapi_migrate_old_files()
-        names = [n for n, _ in results]
-        assert "anthropic-credit-broken" in names
-        assert "anthropic-credit-broken.dpapi" not in names
+        assert ("anthropic-credit-broken", "failed") in results
+        assert real_key.read_bytes() == original_content, "original must be unchanged"
+        migrating = tmp_path / "anthropic-credit-broken.dpapi.migrating"
+        assert not migrating.exists(), "temp cleaned by except block"
 
     def test_refuses_overwrite(self, tmp_path, monkeypatch):
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
