@@ -5,7 +5,7 @@ checks whether it includes OpenAI API credit (ChatGPT Pro/Business do;
 Plus/Free do not).  Read-only: nothing is linked, spent or changed.
 
 The plan type comes from the JWT claims the Codex CLI stores locally,
-mapped to the marketing tier name (e.g. ``prolite`` → ``Pro 100``).
+mapped to the marketing tier name (e.g. ``prolite`` -> ``Pro 100``).
 The subscription details come from the chatgpt.com backend-api.
 
 Official source: help.openai.com/en/articles/20001626
@@ -34,12 +34,11 @@ from claude_swap.codex_usage import (
     _headers,
 )
 
-# JWT plan_type → (marketing name, eligible for API credit, credit amount).
-# Unknown plans show as "unproven" — never print "not eligible" for a plan
-# we haven't verified.
 PLAN_MAP: dict[str, tuple[str, bool, str]] = {
     "prolite": ("Pro 100", True, "$100/mo"),
     "pro": ("Pro 200", True, "$200/mo"),
+    "pro100": ("Pro 100", True, "$100/mo"),
+    "pro200": ("Pro 200", True, "$200/mo"),
     "pro500": ("Pro 500", True, "$500/mo"),
     "business": ("Business", True, "$20-$100/seat (pooled, cap $500)"),
     "team": ("Business", True, "$20-$100/seat (pooled, cap $500)"),
@@ -48,7 +47,7 @@ PLAN_MAP: dict[str, tuple[str, bool, str]] = {
 }
 
 
-def map_plan(jwt_plan: str) -> tuple[str, bool | None, str]:
+def map_plan(jwt_plan: str | None) -> tuple[str, bool | None, str]:
     """Map a JWT plan_type to (display name, eligible, credit note).
 
     Returns eligible=None for unknown plans (unproven).
@@ -67,9 +66,9 @@ class OpenAIStatus:
     number: str
     plan_raw: str
     plan_display: str
-    eligible: bool | None  # None = unproven (unknown plan)
+    eligible: bool | None
     credit_note: str
-    credit_linked: bool | None  # None = could not check
+    credit_linked: bool | None
     credit_usd: float | None
     credit_total_usd: float | None
     expires_at: str | None
@@ -82,7 +81,6 @@ class OpenAIStatus:
 
 
 def _safe_url(base_url: str, path: str) -> str:
-    """Build a URL from base + path, using urlparse for safety."""
     parsed = urllib.parse.urlparse(base_url.rstrip("/"))
     base = parsed.geturl()
     if parsed.hostname == "chatgpt.com" and "/backend-api" not in parsed.path:
@@ -90,8 +88,9 @@ def _safe_url(base_url: str, path: str) -> str:
     return f"{base}/{path.lstrip('/')}"
 
 
-def _fetch_json(url: str, headers: dict, *, timeout: float = 10.0) -> dict[str, Any]:
-    """GET a JSON endpoint. Raises CodexUsageError on auth/network/HTML errors."""
+def _fetch_json(
+    url: str, headers: dict, *, timeout: float = 10.0,
+) -> dict[str, Any]:
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -107,7 +106,8 @@ def _fetch_json(url: str, headers: dict, *, timeout: float = 10.0) -> dict[str, 
                 status_code=exc.code,
             ) from exc
         raise CodexUsageError(
-            f"request failed ({exc.code})", status_code=exc.code) from exc
+            f"request failed ({exc.code})", status_code=exc.code,
+        ) from exc
     except (urllib.error.URLError, OSError) as exc:
         raise CodexUsageError(f"request failed: {exc}") from exc
     except json.JSONDecodeError as exc:
@@ -120,7 +120,6 @@ def fetch_subscription(
     base_url: str = DEFAULT_CHATGPT_BASE_URL,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Read the ChatGPT subscription from the backend-api."""
     url = _safe_url(base_url, "accounts/check")
     return _fetch_json(url, _headers(auth), timeout=timeout)
 
@@ -128,11 +127,6 @@ def fetch_subscription(
 def _extract_plan_from_subscription(
     sub: dict[str, Any], account_id: str | None = None,
 ) -> str | None:
-    """Extract the plan_type from an accounts/check response.
-
-    Uses the workspace matching ``account_id`` when given, otherwise
-    the first account.  Handles ``"subscription": null`` gracefully.
-    """
     accounts = sub.get("accounts", sub.get("account_ordering", []))
     if isinstance(accounts, dict):
         accounts = list(accounts.values())
@@ -166,7 +160,6 @@ def fetch_api_credits_status(
     base_url: str = DEFAULT_CHATGPT_BASE_URL,
     timeout: float = 10.0,
 ) -> dict[str, Any] | None:
-    """Read the API credit link status.  Returns None when unavailable."""
     url = _safe_url(base_url, "payments/checkout/api_credits_status")
     try:
         return _fetch_json(url, _headers(auth), timeout=timeout)
@@ -175,16 +168,25 @@ def fetch_api_credits_status(
 
 
 def _account_id_from_auth(auth: dict[str, Any]) -> str | None:
-    """Extract the account_id from the JWT claims, if present."""
     import base64
-    token = auth.get("token", auth.get("access_token", ""))
+
+    tokens = auth.get("tokens")
+    if isinstance(tokens, dict):
+        stored = tokens.get("account_id")
+        if isinstance(stored, str) and stored:
+            return stored
+        token = tokens.get("access_token", "")
+    else:
+        token = auth.get("token", auth.get("access_token", ""))
     if not token or "." not in token:
         return None
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
         claims = json.loads(base64.urlsafe_b64decode(payload))
-        return claims.get("account_id") or claims.get("https://api.openai.com/auth", {}).get("account_id")
+        return claims.get("chatgpt_account_id") or claims.get(
+            "https://api.openai.com/auth", {},
+        ).get("account_id")
     except (ValueError, KeyError, IndexError, json.JSONDecodeError):
         return None
 
@@ -196,7 +198,6 @@ def read_openai_status(
     *,
     base_url: str = DEFAULT_CHATGPT_BASE_URL,
 ) -> OpenAIStatus:
-    """Read the ChatGPT plan and API credit status for one account."""
     jwt_plan = _plan_type_from_auth(auth)
     display, eligible, credit_note = map_plan(jwt_plan)
 
@@ -229,9 +230,12 @@ def read_openai_status(
     if credits is None:
         return result
 
-    linked = credits.get("linked", credits.get("is_linked", False))
-    result.credit_linked = bool(linked)
-    if linked:
+    linked_raw = credits.get("linked", credits.get("is_linked"))
+    if linked_raw is None:
+        result.credit_linked = None
+    else:
+        result.credit_linked = bool(linked_raw)
+    if result.credit_linked:
         result.credit_usd = credits.get("balance_usd", credits.get("remaining_credits"))
         result.credit_total_usd = credits.get("total_usd", credits.get("total_credits"))
         result.expires_at = credits.get("expires_at", credits.get("expiry"))
@@ -244,7 +248,6 @@ def read_openai_status(
 
 
 def print_status(status: OpenAIStatus) -> None:
-    """Print one account's status in the same style as console status."""
     line = f"  {status.number}: {status.email}  plan: {status.plan_display}"
     if status.plan_raw != status.plan_display:
         line += f" (jwt: {status.plan_raw})"
@@ -255,7 +258,7 @@ def print_status(status: OpenAIStatus) -> None:
         return
 
     if status.eligible is None:
-        print("     API credit: unproven plan — check chatgpt.com billing manually")
+        print("     API credit: unproven plan -- check chatgpt.com billing manually")
         print("     Credit eligible after 7 days on the plan (if the plan qualifies)")
         return
 
@@ -267,8 +270,14 @@ def print_status(status: OpenAIStatus) -> None:
         print(f"     API credit: eligible ({status.credit_note}), link status unknown")
         print("     Credit eligible after 7 days on the plan")
     elif status.credit_linked:
-        usd = f"${status.credit_usd:.2f}" if status.credit_usd is not None else "unknown"
-        total = f"${status.credit_total_usd:.2f}" if status.credit_total_usd is not None else "?"
+        try:
+            usd = f"${float(status.credit_usd):.2f}" if status.credit_usd is not None else "unknown"
+        except (ValueError, TypeError):
+            usd = f"${status.credit_usd}"
+        try:
+            total = f"${float(status.credit_total_usd):.2f}" if status.credit_total_usd is not None else "?"
+        except (ValueError, TypeError):
+            total = f"${status.credit_total_usd}"
         org = status.org_name or status.org_id or "unknown org"
         exp = status.expires_at or "unknown"
         print(f"     API credit: linked to {org}, {usd} of {total} left, expires {exp}")
@@ -279,7 +288,6 @@ def print_status(status: OpenAIStatus) -> None:
 
 
 def openai_command(argv: list[str]) -> None:
-    """``aswap openai status [NUM|EMAIL ...]``."""
     parser = argparse.ArgumentParser(
         prog="aswap openai",
         description="ChatGPT plan and OpenAI API credit status per Codex account.",
