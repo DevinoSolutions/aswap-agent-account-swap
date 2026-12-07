@@ -135,7 +135,9 @@ def _extract_plan_from_subscription(
     for acct in accounts:
         if not isinstance(acct, dict):
             continue
-        if account_id and acct.get("account", {}).get("account_id") != account_id:
+        acct_obj = acct.get("account")
+        acct_aid = acct_obj.get("account_id") if isinstance(acct_obj, dict) else None
+        if account_id and acct_aid != account_id:
             continue
         subscription = acct.get("subscription")
         if subscription is None:
@@ -184,9 +186,9 @@ def _account_id_from_auth(auth: dict[str, Any]) -> str | None:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
         claims = json.loads(base64.urlsafe_b64decode(payload))
-        return claims.get("chatgpt_account_id") or claims.get(
-            "https://api.openai.com/auth", {},
-        ).get("account_id")
+        nested = claims.get("https://api.openai.com/auth")
+        nested_id = nested.get("chatgpt_account_id") if isinstance(nested, dict) else None
+        return claims.get("chatgpt_account_id") or nested_id
     except (ValueError, KeyError, IndexError, json.JSONDecodeError):
         return None
 
@@ -273,11 +275,11 @@ def print_status(status: OpenAIStatus) -> None:
         try:
             usd = f"${float(status.credit_usd):.2f}" if status.credit_usd is not None else "unknown"
         except (ValueError, TypeError):
-            usd = f"${status.credit_usd}"
+            usd = "unknown"
         try:
             total = f"${float(status.credit_total_usd):.2f}" if status.credit_total_usd is not None else "?"
         except (ValueError, TypeError):
-            total = f"${status.credit_total_usd}"
+            total = "unknown"
         org = status.org_name or status.org_id or "unknown org"
         exp = status.expires_at or "unknown"
         print(f"     API credit: linked to {org}, {usd} of {total} left, expires {exp}")

@@ -243,3 +243,59 @@ class TestStringBalance:
         out = capsys.readouterr().out
         assert "$42.00" in out
         assert "$100.00" in out
+
+    def test_non_numeric_balance_prints_unknown(self, capsys):
+        from claude_swap.openai_status import OpenAIStatus, print_status
+        status = OpenAIStatus(
+            email="t@t.com", number="1", plan_raw="prolite",
+            plan_display="Pro 100", eligible=True, credit_note="$100/mo",
+            credit_linked=True, credit_usd="n/a", credit_total_usd="n/a",
+            expires_at="2027-01-11", org_id="org-x", org_name="Personal",
+            error=None,
+        )
+        print_status(status)
+        out = capsys.readouterr().out
+        assert "$n/a" not in out
+        assert "unknown" in out
+
+
+class TestNestedJwtClaim:
+    """chatgpt_account_id inside the https://api.openai.com/auth nested claim."""
+
+    def test_reads_chatgpt_account_id_from_nested_claim(self):
+        import base64, json
+        claims = {
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct_nested42"},
+        }
+        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+        token = f"hdr.{payload}.sig"
+        auth = {"tokens": {"access_token": token}}
+        assert _account_id_from_auth(auth) == "acct_nested42"
+
+    def test_top_level_beats_nested(self):
+        import base64, json
+        claims = {
+            "chatgpt_account_id": "acct_top",
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct_nested"},
+        }
+        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+        token = f"hdr.{payload}.sig"
+        auth = {"tokens": {"access_token": token}}
+        assert _account_id_from_auth(auth) == "acct_top"
+
+
+class TestNullAccountGuard:
+    """A workspace entry with 'account': null must not crash."""
+
+    def test_null_account_does_not_crash(self):
+        sub = {"accounts": [
+            {"account": None, "subscription": {"plan_type": "prolite"}},
+        ]}
+        assert _extract_plan_from_subscription(sub) == "prolite"
+
+    def test_null_account_skipped_for_id_match(self):
+        sub = {"accounts": [
+            {"account": None, "subscription": {"plan_type": "free"}},
+            {"account": {"account_id": "a2"}, "subscription": {"plan_type": "prolite"}},
+        ]}
+        assert _extract_plan_from_subscription(sub, account_id="a2") == "prolite"
