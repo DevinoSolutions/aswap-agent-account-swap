@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -743,6 +744,127 @@ class TestDpapiEncrypt:
         assert dest.exists()
         assert dest.suffix == ".dpapi"
         assert dest.read_bytes() != b"sk-ant-api03-TEST"
+        got = cs.dpapi_decrypt_key("test-key")
+        assert got == "sk-ant-api03-TEST"
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_dpapi_file_is_convertto_securestring_compatible(self, tmp_path, monkeypatch):
+        """Mirrors copy-secret.ps1 lines 13-15: Get-Content | ConvertTo-SecureString,
+        then PtrToStringBSTR to recover the plaintext."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        cs.dpapi_encrypt_key("roundtrip-test-value", "compat-key")
+        path = str(tmp_path / "compat-key.dpapi").replace("'", "''")
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'; "
+             "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+             "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+             f"$ss = (Get-Content '{path}' -Raw).Trim() | ConvertTo-SecureString; "
+             "$p = [Runtime.InteropServices.Marshal]::PtrToStringBSTR("
+             "[Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)); "
+             "[Console]::Out.Write($p)"],
+            capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0, f"ConvertTo-SecureString failed: {r.stderr}"
+        assert r.stdout == "roundtrip-test-value"
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_failed_encrypt_raises_and_leaves_no_file(self, tmp_path, monkeypatch):
+        """A broken encryption must raise and clean up the partial file."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        original_run = subprocess.run
+
+        call_count = [0]
+        def sabotaged_run(cmd, **kw):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                r = original_run(cmd, **kw)
+                (tmp_path / "bad.dpapi").write_bytes(b"\xff\xfe\x00")
+                return r
+            return original_run(cmd, **kw)
+
+        monkeypatch.setattr(subprocess, "run", sabotaged_run)
+        with pytest.raises(Exception):
+            cs.dpapi_encrypt_key("sk-ant-api03-TEST", "bad")
+        assert not (tmp_path / "bad.dpapi").exists(), "partial file must be cleaned up"
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_old_raw_protecteddata_format_readable(self, tmp_path, monkeypatch):
+        """Old files written with ProtectedData.Protect (raw bytes) are still readable."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        secret = "sk-ant-api03-OLD-FORMAT-TEST"
+        escaped = str(tmp_path / "old-key.dpapi").replace("'", "''")
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'; "
+             "Add-Type -AssemblyName System.Security; "
+             "$bytes = [Text.Encoding]::UTF8.GetBytes($input); "
+             "$enc = [Security.Cryptography.ProtectedData]::Protect("
+             "$bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); "
+             f"[IO.File]::WriteAllBytes('{escaped}', $enc)"],
+            input=secret, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0, f"old-format write failed: {r.stderr}"
+        got = cs.dpapi_decrypt_key("old-key")
+        assert got == secret
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_key_never_in_subprocess_argv_or_env(self, tmp_path, monkeypatch):
+        """The raw key must never appear in the command line or env of a subprocess."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        secret = "sk-ant-api03-NEVER-IN-ARGV"
+        calls = []
+        original_run = subprocess.run
+
+        def recording_run(cmd, **kw):
+            calls.append((list(cmd) if isinstance(cmd, (list, tuple)) else [cmd],
+                          kw.get("env", {})))
+            return original_run(cmd, **kw)
+
+        monkeypatch.setattr(subprocess, "run", recording_run)
+        cs.dpapi_encrypt_key(secret, "argv-test")
+        for cmd_args, env in calls:
+            for arg in cmd_args:
+                assert secret not in arg, f"key leaked into argv: {arg[:20]}..."
+            for k, v in env.items():
+                assert secret not in str(v), f"key leaked into env {k}"
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_empty_key_raises_and_leaves_no_file(self, tmp_path, monkeypatch):
+        """An empty key fails encryption and leaves no partial file."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        with pytest.raises(cs.ConsoleError):
+            cs.dpapi_encrypt_key("", "empty-key")
+        assert not (tmp_path / "empty-key.dpapi").exists()
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_migrate_rewrites_old_format_atomically(self, tmp_path, monkeypatch):
+        """Migration writes .dpapi.new, verifies, then os.replace — the original
+        always exists at every point."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        secret = "sk-ant-api03-MIGRATE-TEST"
+        escaped = str(tmp_path / "anthropic-credit-migrate.dpapi").replace("'", "''")
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'; "
+             "Add-Type -AssemblyName System.Security; "
+             "$bytes = [Text.Encoding]::UTF8.GetBytes($input); "
+             "$enc = [Security.Cryptography.ProtectedData]::Protect("
+             "$bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); "
+             f"[IO.File]::WriteAllBytes('{escaped}', $enc)"],
+            input=secret, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0
+        results = cs.dpapi_migrate_old_files()
+        migrated = [(n, s) for n, s in results if n == "anthropic-credit-migrate"]
+        assert migrated == [("anthropic-credit-migrate", "migrated")]
+        got = cs.dpapi_decrypt_key("anthropic-credit-migrate")
+        assert got == secret
+        assert not (tmp_path / "anthropic-credit-migrate-migrate-tmp.dpapi").exists()
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_migrate_reports_ok_for_hex_files(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        cs.dpapi_encrypt_key("sk-ant-api03-HEX", "anthropic-credit-already-hex")
+        results = cs.dpapi_migrate_old_files()
+        assert ("anthropic-credit-already-hex", "ok") in results
 
     def test_refuses_overwrite(self, tmp_path, monkeypatch):
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)

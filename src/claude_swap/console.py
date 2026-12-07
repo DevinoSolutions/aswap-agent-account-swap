@@ -1529,17 +1529,27 @@ def dpapi_encrypt_key(raw_key: str, name: str) -> Path:
     _DPAPI_DIR.mkdir(parents=True, exist_ok=True)
     escaped_dest = str(dest).replace("'", "''")
     done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command",
-         "Add-Type -AssemblyName System.Security; "
-         "$b = [System.Text.Encoding]::UTF8.GetBytes($input); "
-         "$enc = [System.Security.Cryptography.ProtectedData]::"
-         "Protect($b, $null, 'CurrentUser'); "
-         f"[IO.File]::WriteAllBytes('{escaped_dest}', $enc)"],
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference = 'Stop'; "
+         "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+         "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+         "$plain = [Console]::In.ReadToEnd(); "
+         "$ss = ConvertTo-SecureString $plain -AsPlainText -Force; "
+         "$hex = ConvertFrom-SecureString $ss; "
+         f"Set-Content -Path '{escaped_dest}' -Value $hex -NoNewline -Encoding UTF8"],
         input=raw_key, capture_output=True, text=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if done.returncode != 0 or not dest.exists():
+        dest.unlink(missing_ok=True)
         raise ConsoleError(f"DPAPI encrypt failed: {done.stderr.strip()}")
+    try:
+        got = dpapi_decrypt_key(dest.stem)
+        if hashlib.sha256(got.encode()).digest() != hashlib.sha256(raw_key.encode()).digest():
+            raise ConsoleError("DPAPI round-trip: decrypted key does not match")
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
     _restrict_to_user(dest)
     return dest
 
@@ -1878,21 +1888,108 @@ def _dpapi_supported() -> bool:
 
 
 def dpapi_decrypt_key(name: str) -> str:
-    """The key ``dpapi_encrypt_key`` stored under ``name``. Never print it."""
+    """The key ``dpapi_encrypt_key`` stored under ``name``. Never print it.
+
+    Reads the ConvertFrom-SecureString hex format first (the current format).
+    Falls back to raw ProtectedData.Unprotect for old files written before
+    the hex-format fix (PR #79).
+    """
     dest = _DPAPI_DIR / f"{name}.dpapi"
     escaped = str(dest).replace("'", "''")
     done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command",
-         "Add-Type -AssemblyName System.Security; "
-         f"$b = [IO.File]::ReadAllBytes('{escaped}'); "
-         "$p = [System.Security.Cryptography.ProtectedData]::Unprotect($b, $null, 'CurrentUser'); "
-         "[Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($p))"],
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference = 'Stop'; "
+         "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+         "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+         f"$ss = (Get-Content '{escaped}' -Raw).Trim() | ConvertTo-SecureString; "
+         "$p = [Runtime.InteropServices.Marshal]::PtrToStringBSTR("
+         "[Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)); "
+         "[Console]::Out.Write($p)"],
         capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     raw = done.stdout.strip()
-    if done.returncode != 0 or not raw:
-        raise ConsoleError(f"cannot read {dest} (DPAPI)")
-    return raw
+    if done.returncode == 0 and raw:
+        return raw
+    raw = _dpapi_decrypt_raw_protecteddata(dest)
+    if raw:
+        return raw
+    raise ConsoleError(f"cannot read {dest} (DPAPI)")
+
+
+def _dpapi_decrypt_raw_protecteddata(dest: Path) -> str | None:
+    """Fall back to raw ProtectedData.Unprotect for old-format DPAPI files."""
+    if not dest.exists():
+        return None
+    escaped = str(dest).replace("'", "''")
+    done = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference = 'Stop'; "
+         "Add-Type -AssemblyName System.Security; "
+         f"$raw = [IO.File]::ReadAllBytes('{escaped}'); "
+         "$plain = [Security.Cryptography.ProtectedData]::Unprotect("
+         "$raw, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); "
+         "[Console]::Out.Write([Text.Encoding]::UTF8.GetString($plain))"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    raw = done.stdout.strip()
+    return raw if done.returncode == 0 and raw else None
+
+
+def dpapi_migrate_old_files() -> list[tuple[str, str]]:
+    """Re-encrypt old raw-ProtectedData DPAPI files to the hex format.
+
+    Returns ``[(name, status)]`` for each file, where status is one of:
+    ``"ok"`` (already hex format), ``"migrated"`` (re-encrypted),
+    ``"failed"`` (could not read or re-encrypt).
+
+    Touches ``anthropic-credit-*.dpapi`` and ``orf-*.dpapi`` under the
+    secrets directory.  The write is atomic: ``.dpapi.new`` is written
+    and verified, then ``os.replace()`` overwrites the original, so the
+    original always exists at every point.
+    """
+    if not _dpapi_supported() or not _DPAPI_DIR.is_dir():
+        return []
+    results: list[tuple[str, str]] = []
+    globs = ["anthropic-credit-*.dpapi", "orf-*.dpapi"]
+    seen: set[str] = set()
+    for pattern in globs:
+        for path in sorted(_DPAPI_DIR.glob(pattern)):
+            name = path.stem
+            if name in seen:
+                continue
+            seen.add(name)
+            done = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "$ErrorActionPreference = 'Stop'; "
+                 "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+                 "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+                 f"$ss = (Get-Content '{str(path).replace(chr(39), chr(39) * 2)}' -Raw).Trim() "
+                 "| ConvertTo-SecureString"],
+                capture_output=True, text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if done.returncode == 0:
+                results.append((name, "ok"))
+                continue
+            raw = _dpapi_decrypt_raw_protecteddata(path)
+            if not raw:
+                results.append((name, "failed"))
+                continue
+            tmp_name = f"{name}-migrate-tmp"
+            tmp_path = _DPAPI_DIR / f"{tmp_name}.dpapi"
+            tmp_path.unlink(missing_ok=True)
+            try:
+                dpapi_encrypt_key(raw, tmp_name)
+                got = dpapi_decrypt_key(tmp_name)
+                if got != raw:
+                    raise ConsoleError("migration round-trip mismatch")
+                os.replace(tmp_path, path)
+                results.append((name, "migrated"))
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                results.append((name, "failed"))
+    return results
 
 
 def _proxy_admin_key() -> str | None:
@@ -2769,6 +2866,18 @@ def _login(sw, args) -> None:
     print(accent(f"  Console session stored ({note})"))
 
 
+def _migrate_dpapi(_sw, _args) -> None:
+    results = dpapi_migrate_old_files()
+    if not results:
+        print("No DPAPI key files found.")
+        return
+    for name, status in results:
+        print(f"  {name}: {status}")
+    migrated = sum(1 for _, s in results if s == "migrated")
+    if migrated:
+        print(f"\n{migrated} file(s) re-encrypted to hex format.")
+
+
 def _extract_keys(sw, args) -> None:
     """Read every account's credit and keys, flag expiring credit, create
     missing keys, and write them to ``--dir`` or DPAPI without printing."""
@@ -2952,6 +3061,8 @@ def console_command(argv: list[str]) -> None:
     p.add_argument("--no-notify", action="store_true",
                    help="send no notice (widget alert, proxy alert email) for reminders, claims and failures")
     p.add_argument("--chrome", metavar="PATH")
+    sub.add_parser("migrate-dpapi",
+                   help="re-encrypt old raw-ProtectedData DPAPI files to the hex format")
     p = sub.add_parser("extract-keys",
                         help="show credit and keys for every account; create missing keys into --dir or --dpapi")
     p.add_argument("accounts", nargs="*", metavar="NUM|EMAIL", help="default: every account")
@@ -2970,7 +3081,7 @@ def console_command(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     if args.action is None:
         parser.error("a subcommand is required: credit, status, create-key, revoke-key, link-credit, "
-                     "extract-keys, claim-due")
+                     "extract-keys, claim-due, migrate-dpapi")
     if args.action == "claim-due" and args.push_proxy and not args.dpapi:
         parser.error("--push-proxy needs --dpapi (the key must be kept before it is sent)")
     if args.action == "login":
@@ -2980,7 +3091,8 @@ def console_command(argv: list[str]) -> None:
         sw = _switcher(args.debug)
         {"status": _status, "credit": _credit_dashboard, "create-key": _create_key,
          "revoke-key": _revoke_key, "link-credit": _link_credit,
-         "extract-keys": _extract_keys, "claim-due": _claim_due}[args.action](sw, args)
+         "extract-keys": _extract_keys, "claim-due": _claim_due,
+         "migrate-dpapi": _migrate_dpapi}[args.action](sw, args)
     except bs.LoginWall as e:
         error(f"Error: Console sign-in stopped ({e.kind}): {e}")
         sys.exit(1)
