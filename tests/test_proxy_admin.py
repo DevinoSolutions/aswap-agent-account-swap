@@ -116,6 +116,20 @@ class TestAddKey:
         assert "422" in err
         assert "refused" in err.lower()
 
+    def test_key_never_in_stderr_on_http_error(self, tmp_path, capsys):
+        key_file = tmp_path / "key.txt"
+        key_file.write_text(FAKE_API_KEY)
+
+        err_body = json.dumps({"error": f"bad key: {FAKE_API_KEY}"}).encode()
+        exc = HTTPError("url", 422, "Unprocessable", {}, BytesIO(err_body))
+
+        with patch("urllib.request.urlopen", side_effect=exc):
+            with pytest.raises(SystemExit):
+                pa.proxy_command(["add-key", "--key-file", str(key_file)])
+        captured = capsys.readouterr()
+        assert FAKE_API_KEY not in captured.err
+        assert FAKE_API_KEY not in captured.out
+
     def test_key_value_never_in_output(self, tmp_path, capsys):
         key_file = tmp_path / "key.txt"
         key_file.write_text(FAKE_API_KEY)
@@ -166,6 +180,13 @@ class TestRemoveKey:
 
         req = mock_open.call_args[0][0]
         assert "other.test" in req.full_url
+
+    def test_remove_key_rejects_invalid_fp8(self, capsys):
+        for bad in ["DEADBEEF", "short", "not-hex!", "12345678x", "../etc/passwd"]:
+            with pytest.raises(SystemExit):
+                pa.proxy_command(["remove-key", bad])
+            err = capsys.readouterr().err
+            assert "8 lowercase hex" in err
 
     def test_remove_key_http_error(self, capsys):
         err_body = json.dumps({"error": "key not found"}).encode()

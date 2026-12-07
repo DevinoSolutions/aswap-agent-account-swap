@@ -9,10 +9,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+_FP8_RE = re.compile(r"^[0-9a-f]{8}$")
 
 DEFAULT_PROXY_URL = "https://proxyai.devino.ca"
 ADMIN_KEY_DPAPI_NAME = "free-tools-proxy-admin-key"
@@ -46,9 +49,12 @@ def _api(method: str, url: str, admin_key: str,
             err = json.loads(exc.read())
         except Exception:
             err = {}
-        print(f"error: HTTP {exc.code}: {err.get('error', 'unknown')}", file=sys.stderr)
-        if err.get("fp8"):
-            print(f"  fp8={err['fp8']}", file=sys.stderr)
+        msg = str(err.get("error", "unknown"))[:120]
+        msg = re.sub(r"sk-ant-\S+", "<key>", msg)
+        print(f"error: HTTP {exc.code}: {msg}", file=sys.stderr)
+        fp8 = err.get("fp8", "")
+        if fp8 and _FP8_RE.match(str(fp8)):
+            print(f"  fp8={fp8}", file=sys.stderr)
         sys.exit(1)
     except (urllib.error.URLError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -87,6 +93,9 @@ def _add_key(args: argparse.Namespace) -> None:
 
 
 def _remove_key(args: argparse.Namespace) -> None:
+    if not _FP8_RE.match(args.fp8):
+        print(f"error: fp8 must be 8 lowercase hex chars, got {args.fp8!r}", file=sys.stderr)
+        sys.exit(1)
     admin_key = _read_admin_key()
     url = f"{args.proxy_url.rstrip('/')}/api/admin/paid-keys/{args.fp8}"
     result = _api("DELETE", url, admin_key)
