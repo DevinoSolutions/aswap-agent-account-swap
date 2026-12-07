@@ -827,6 +827,45 @@ class TestDpapiEncrypt:
             for k, v in env.items():
                 assert secret not in str(v), f"key leaked into env {k}"
 
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_empty_key_raises_and_leaves_no_file(self, tmp_path, monkeypatch):
+        """An empty key fails encryption and leaves no partial file."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        with pytest.raises(cs.ConsoleError):
+            cs.dpapi_encrypt_key("", "empty-key")
+        assert not (tmp_path / "empty-key.dpapi").exists()
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_migrate_rewrites_old_format_atomically(self, tmp_path, monkeypatch):
+        """Migration writes .dpapi.new, verifies, then os.replace — the original
+        always exists at every point."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        secret = "sk-ant-api03-MIGRATE-TEST"
+        escaped = str(tmp_path / "anthropic-credit-migrate.dpapi").replace("'", "''")
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'; "
+             "Add-Type -AssemblyName System.Security; "
+             "$bytes = [Text.Encoding]::UTF8.GetBytes($input); "
+             "$enc = [Security.Cryptography.ProtectedData]::Protect("
+             "$bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); "
+             f"[IO.File]::WriteAllBytes('{escaped}', $enc)"],
+            input=secret, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0
+        results = cs.dpapi_migrate_old_files()
+        migrated = [(n, s) for n, s in results if n == "anthropic-credit-migrate"]
+        assert migrated == [("anthropic-credit-migrate", "migrated")]
+        got = cs.dpapi_decrypt_key("anthropic-credit-migrate")
+        assert got == secret
+        assert not (tmp_path / "anthropic-credit-migrate-migrate-tmp.dpapi").exists()
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_migrate_reports_ok_for_hex_files(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        cs.dpapi_encrypt_key("sk-ant-api03-HEX", "anthropic-credit-already-hex")
+        results = cs.dpapi_migrate_old_files()
+        assert ("anthropic-credit-already-hex", "ok") in results
+
     def test_refuses_overwrite(self, tmp_path, monkeypatch):
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
         (tmp_path / "existing.dpapi").write_text("x")
