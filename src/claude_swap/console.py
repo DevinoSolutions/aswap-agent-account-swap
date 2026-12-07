@@ -1954,6 +1954,8 @@ def dpapi_migrate_old_files() -> list[tuple[str, str]]:
         return []
     for leftover in _DPAPI_DIR.glob("*.dpapi.migrating"):
         leftover.unlink(missing_ok=True)
+    for leftover in _DPAPI_DIR.glob("*-migrate-tmp.dpapi"):
+        leftover.unlink(missing_ok=True)
     results: list[tuple[str, str]] = []
     globs = ["anthropic-credit-*.dpapi", "orf-*.dpapi"]
     seen: set[str] = set()
