@@ -1944,19 +1944,23 @@ def dpapi_migrate_old_files() -> list[tuple[str, str]]:
     ``"failed"`` (could not read or re-encrypt).
 
     Touches ``anthropic-credit-*.dpapi`` and ``orf-*.dpapi`` under the
-    secrets directory.  The write is atomic: ``.dpapi.new`` is written
-    and verified, then ``os.replace()`` overwrites the original, so the
-    original always exists at every point.
+    secrets directory.  The write is atomic: a ``.dpapi.migrating`` temp
+    is written and verified, then ``os.replace()`` overwrites the original,
+    so the original always exists at every point.  An interrupted run may
+    leave ``.dpapi.migrating`` files; these are cleaned up at the start
+    of the next run and never match the key globs.
     """
     if not _dpapi_supported() or not _DPAPI_DIR.is_dir():
         return []
+    for leftover in _DPAPI_DIR.glob("*.dpapi.migrating"):
+        leftover.unlink(missing_ok=True)
     results: list[tuple[str, str]] = []
     globs = ["anthropic-credit-*.dpapi", "orf-*.dpapi"]
     seen: set[str] = set()
     for pattern in globs:
         for path in sorted(_DPAPI_DIR.glob(pattern)):
             name = path.stem
-            if name in seen:
+            if name in seen or "-migrate-tmp" in name:
                 continue
             seen.add(name)
             done = subprocess.run(
@@ -1976,13 +1980,38 @@ def dpapi_migrate_old_files() -> list[tuple[str, str]]:
             if not raw:
                 results.append((name, "failed"))
                 continue
-            tmp_name = f"{name}-migrate-tmp"
-            tmp_path = _DPAPI_DIR / f"{tmp_name}.dpapi"
+            tmp_path = path.with_suffix(".dpapi.migrating")
             tmp_path.unlink(missing_ok=True)
             try:
-                dpapi_encrypt_key(raw, tmp_name)
-                got = dpapi_decrypt_key(tmp_name)
-                if got != raw:
+                escaped_tmp = str(tmp_path).replace("'", "''")
+                enc = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                     "$ErrorActionPreference = 'Stop'; "
+                     "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+                     "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+                     "$plain = [Console]::In.ReadToEnd(); "
+                     "$ss = ConvertTo-SecureString $plain -AsPlainText -Force; "
+                     "$hex = ConvertFrom-SecureString $ss; "
+                     f"Set-Content -Path '{escaped_tmp}' -Value $hex -NoNewline -Encoding UTF8"],
+                    input=raw, capture_output=True, text=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if enc.returncode != 0 or not tmp_path.exists():
+                    raise ConsoleError(f"re-encrypt failed: {enc.stderr.strip()}")
+                dec = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                     "$ErrorActionPreference = 'Stop'; "
+                     "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+                     "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+                     f"$ss = (Get-Content '{escaped_tmp}' -Raw).Trim() | ConvertTo-SecureString; "
+                     "$p = [Runtime.InteropServices.Marshal]::PtrToStringBSTR("
+                     "[Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)); "
+                     "[Console]::Out.Write($p)"],
+                    capture_output=True, text=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                got = dec.stdout.strip()
+                if dec.returncode != 0 or got != raw:
                     raise ConsoleError("migration round-trip mismatch")
                 os.replace(tmp_path, path)
                 results.append((name, "migrated"))
@@ -2037,6 +2066,8 @@ def local_key_prints() -> list[tuple[str, str]]:
     out = []
     for pattern in ("anthropic-credit-*.dpapi", "orf-*.dpapi"):
         for path in sorted(_DPAPI_DIR.glob(pattern)):
+            if "-migrate-tmp" in path.stem:
+                continue
             try:
                 raw = dpapi_decrypt_key(path.stem)
             except (ConsoleError, OSError):
