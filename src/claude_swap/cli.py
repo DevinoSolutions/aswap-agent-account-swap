@@ -2155,6 +2155,11 @@ def main() -> None:
 
         console_command(argv[1:])
         return
+    if argv and argv[0] == "openai":
+        from claude_swap.openai_status import openai_command
+
+        openai_command(argv[1:])
+        return
     if argv and argv[0] == "login":
         # `aswap login` is the friendly spelling of `aswap billing login`:
         # capture a claude.ai session and mint a CC OAuth token in one step.
@@ -2294,6 +2299,7 @@ Commands:
   %(prog)s billing <command>          exact billing, weekly resets, resub plan
   %(prog)s reset <num|email> [7d|model] list or use a claude.ai limit reset
   %(prog)s console <command>          API credits and keys (claude.ai + Claude Console)
+  %(prog)s openai status              ChatGPT plan and OpenAI API credit per Codex account
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s warmup                     keep five-hour windows ready (opt-in spend)
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)

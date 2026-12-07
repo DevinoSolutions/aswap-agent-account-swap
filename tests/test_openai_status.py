@@ -4,12 +4,12 @@ from __future__ import annotations
 import pytest
 
 from claude_swap.openai_status import (
+    _account_id_from_auth,
     _extract_plan_from_subscription,
     _safe_url,
     map_plan,
 )
 
-# ---- plan mapping --------------------------------------------------------
 
 class TestPlanMapping:
     def test_prolite_maps_to_pro_100(self):
@@ -35,7 +35,7 @@ class TestPlanMapping:
         display, eligible, _ = map_plan("some_new_tier")
         assert "unproven" in display.lower()
         assert "some_new_tier" in display
-        assert eligible is None  # not False — genuinely unknown
+        assert eligible is None
 
     def test_empty_plan(self):
         display, eligible, _ = map_plan("")
@@ -53,8 +53,6 @@ class TestPlanMapping:
         _, eligible, _ = map_plan("Pro")
         assert eligible is True
 
-
-# ---- subscription extraction --------------------------------------------
 
 class TestSubscriptionExtraction:
     def test_null_subscription_does_not_crash(self):
@@ -84,12 +82,9 @@ class TestSubscriptionExtraction:
         assert _extract_plan_from_subscription(sub, account_id="a2") == "prolite"
 
     def test_account_id_fallback(self):
-        """When account_id doesn't match any, fall back to first."""
         sub = {"accounts": [{"subscription": {"plan_type": "pro"}}]}
         assert _extract_plan_from_subscription(sub, account_id="missing") == "pro"
 
-
-# ---- URL building --------------------------------------------------------
 
 class TestUrls:
     def test_safe_url_adds_backend_api(self):
@@ -102,11 +97,8 @@ class TestUrls:
         assert url.count("backend-api") == 1
 
 
-# ---- error handling ------------------------------------------------------
-
 class TestErrorHandling:
     def test_html_response_raises(self):
-        """An HTML 200 (Cloudflare challenge) must not crash the JSON parser."""
         from unittest.mock import MagicMock, patch
 
         html = b"<html><head><title>Checking...</title></head></html>"
@@ -135,7 +127,6 @@ class TestErrorHandling:
                 _fetch_json("https://example.com/test", {})
 
     def test_api_credits_404_returns_none(self):
-        """A 404 from the credits endpoint means not eligible, not a crash."""
         import urllib.error
         from unittest.mock import patch
 
@@ -145,3 +136,110 @@ class TestErrorHandling:
         with patch("urllib.request.urlopen", side_effect=raise_404):
             from claude_swap.openai_status import fetch_api_credits_status
             assert fetch_api_credits_status({"token": "x"}) is None
+
+
+class TestAccountIdFromAuth:
+    """_account_id_from_auth reads the real Codex auth.json shape."""
+
+    def test_reads_tokens_account_id_first(self):
+        auth = {"tokens": {"account_id": "acct_abc123", "access_token": "x.y.z"}}
+        assert _account_id_from_auth(auth) == "acct_abc123"
+
+    def test_reads_chatgpt_account_id_from_jwt(self):
+        import base64
+        claims = {"chatgpt_account_id": "acct_jwt999"}
+        payload = base64.urlsafe_b64encode(
+            __import__("json").dumps(claims).encode()
+        ).rstrip(b"=").decode()
+        token = f"hdr.{payload}.sig"
+        auth = {"tokens": {"access_token": token}}
+        assert _account_id_from_auth(auth) == "acct_jwt999"
+
+    def test_falls_back_to_flat_token_key(self):
+        import base64
+        claims = {"chatgpt_account_id": "acct_flat"}
+        payload = base64.urlsafe_b64encode(
+            __import__("json").dumps(claims).encode()
+        ).rstrip(b"=").decode()
+        token = f"hdr.{payload}.sig"
+        auth = {"token": token}
+        assert _account_id_from_auth(auth) == "acct_flat"
+
+    def test_returns_none_for_empty_auth(self):
+        assert _account_id_from_auth({}) is None
+
+    def test_returns_none_for_bad_jwt(self):
+        auth = {"tokens": {"access_token": "not-a-jwt"}}
+        assert _account_id_from_auth(auth) is None
+
+
+class TestCreditLinkedUnknown:
+    """When neither 'linked' nor 'is_linked' is present, credit_linked is None."""
+
+    def test_unknown_shape_gives_none(self):
+        from unittest.mock import MagicMock, patch
+        import json as _json
+
+        credits_resp = {"some_other_key": True}
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = _json.dumps(credits_resp).encode()
+        mock_resp.__enter__ = lambda s: s
+        mock_resp.__exit__ = MagicMock(return_value=False)
+
+        sub_resp = {"accounts": [{"subscription": {"plan_type": "prolite"}}]}
+        mock_sub = MagicMock()
+        mock_sub.read.return_value = _json.dumps(sub_resp).encode()
+        mock_sub.__enter__ = lambda s: s
+        mock_sub.__exit__ = MagicMock(return_value=False)
+
+        responses = iter([mock_sub, mock_resp])
+
+        with patch("urllib.request.urlopen", side_effect=lambda *a, **kw: next(responses)):
+            from claude_swap.openai_status import read_openai_status
+            status = read_openai_status(
+                {"tokens": {"access_token": "x.y.z"}}, "test@test.com", "1",
+            )
+        assert status.credit_linked is None
+
+    def test_linked_true_gives_true(self):
+        from unittest.mock import MagicMock, patch
+        import json as _json
+
+        credits_resp = {"linked": True, "balance_usd": 42.0, "total_usd": 100.0}
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = _json.dumps(credits_resp).encode()
+        mock_resp.__enter__ = lambda s: s
+        mock_resp.__exit__ = MagicMock(return_value=False)
+
+        sub_resp = {"accounts": [{"subscription": {"plan_type": "prolite"}}]}
+        mock_sub = MagicMock()
+        mock_sub.read.return_value = _json.dumps(sub_resp).encode()
+        mock_sub.__enter__ = lambda s: s
+        mock_sub.__exit__ = MagicMock(return_value=False)
+
+        responses = iter([mock_sub, mock_resp])
+
+        with patch("urllib.request.urlopen", side_effect=lambda *a, **kw: next(responses)):
+            from claude_swap.openai_status import read_openai_status
+            status = read_openai_status(
+                {"tokens": {"access_token": "x.y.z"}}, "test@test.com", "1",
+            )
+        assert status.credit_linked is True
+
+
+class TestStringBalance:
+    """A string balance like '42.00' must not crash the :.2f format."""
+
+    def test_string_balance_does_not_crash(self, capsys):
+        from claude_swap.openai_status import OpenAIStatus, print_status
+        status = OpenAIStatus(
+            email="t@t.com", number="1", plan_raw="prolite",
+            plan_display="Pro 100", eligible=True, credit_note="$100/mo",
+            credit_linked=True, credit_usd="42.00", credit_total_usd="100.00",
+            expires_at="2027-01-11", org_id="org-x", org_name="Personal",
+            error=None,
+        )
+        print_status(status)
+        out = capsys.readouterr().out
+        assert "$42.00" in out
+        assert "$100.00" in out
