@@ -36,6 +36,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -51,6 +52,8 @@ from pathlib import Path
 from claude_swap import billing_session as bs
 from claude_swap import endpoints, inbox
 from claude_swap.printer import accent, dimmed, error, muted, warning
+
+log = logging.getLogger(__name__)
 
 FILE_NAME = "console_sessions.json"
 SITE_NAME = "Claude Console"
@@ -621,9 +624,9 @@ async def _handle_email_verification(
 
     from claude_swap import inbox
 
-    log.info("Console asked for email verification on %s; reading code from inbox", email)
+    print(accent(f"     Console asked for email verification; reading code from inbox"))
     # 1. Snapshot the inboxes BEFORE clicking "Send code" so we only see new mail
-    sources = inbox.open_sources(root, log.info)
+    sources = inbox.open_sources(root, lambda m: print(dimmed(f"     {m}")))
     if not sources:
         raise ConsoleError(
             "the Console asked for email verification but no inbox is connected "
@@ -633,7 +636,7 @@ async def _handle_email_verification(
     # 2. Click "Send code"
     await asyncio.sleep(1)
     await _nd_click(tab, "button", "Send code", 15)
-    log.info("clicked Send code; waiting for the email to arrive")
+    print(dimmed("     clicked Send code; waiting for the email"))
 
     # 3. Wait for the code input field to appear
     for _ in range(15):
@@ -648,7 +651,7 @@ async def _handle_email_verification(
 
     # 4. Read the verification code from email
     code = inbox.wait_for_code(sources, snapshots, timeout_s=90.0,
-                               out=log.info)
+                               out=lambda m: print(dimmed(f"     {m}")))
     for s in sources:
         s.close()
     if not code:
@@ -656,7 +659,7 @@ async def _handle_email_verification(
             "the Console's email verification code did not arrive within 90 s; "
             "check that mail from mail.anthropic.com reaches the connected inbox"
         )
-    log.info("received verification code (6 digits)")
+    print(accent("     verification code received"))
 
     # 5. Type the code
     code_sel = (
