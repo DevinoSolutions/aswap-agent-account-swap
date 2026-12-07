@@ -900,40 +900,36 @@ class TestDpapiEncrypt:
         original_content = b"original-raw-protecteddata"
         real_key = tmp_path / "anthropic-credit-broken.dpapi"
         real_key.write_bytes(original_content)
+        secret = "decrypted-secret"
 
-        call_count = [0]
         def fake_subprocess_run(cmd, **kw):
-            call_count[0] += 1
+            joined = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
             m = MagicMock()
-            if call_count[0] == 1:
-                m.returncode = 1
-            elif call_count[0] == 2:
-                m.returncode = 0
-                m.stdout = "decrypted-secret"
-                m.stderr = ""
-            elif call_count[0] == 3:
+            m.stderr = ""
+            if "Set-Content" in joined:
                 (tmp_path / "anthropic-credit-broken.dpapi.migrating").write_text("hex")
                 m.returncode = 0
                 m.stdout = ""
-                m.stderr = ""
-            elif call_count[0] == 4:
+            elif "SecureStringToBSTR" in joined:
                 m.returncode = 0
-                m.stdout = "decrypted-secret"
-                m.stderr = ""
+                m.stdout = secret
             else:
                 m.returncode = 1
+                m.stdout = ""
             return m
 
         monkeypatch.setattr(cs, "_dpapi_decrypt_raw_protecteddata",
-                            lambda p: "decrypted-secret")
+                            lambda p: secret)
         monkeypatch.setattr("subprocess.run", fake_subprocess_run)
 
-        real_replace = os.replace
+        replace_called = [False]
         def failing_replace(src, dst):
+            replace_called[0] = True
             raise OSError("disk full")
         monkeypatch.setattr("os.replace", failing_replace)
 
         results = cs.dpapi_migrate_old_files()
+        assert replace_called[0], "os.replace must have been reached"
         assert ("anthropic-credit-broken", "failed") in results
         assert real_key.read_bytes() == original_content, "original must be unchanged"
         migrating = tmp_path / "anthropic-credit-broken.dpapi.migrating"
