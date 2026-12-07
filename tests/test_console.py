@@ -879,6 +879,28 @@ class TestDpapiEncrypt:
         results = cs.dpapi_migrate_old_files()
         assert ("anthropic-credit-already-hex", "ok") in results
 
+    def test_leftover_migrating_cleaned_on_rerun(self, tmp_path, monkeypatch):
+        """An interrupted migration leaves .dpapi.migrating; next run cleans it."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        leftover = tmp_path / "anthropic-credit-stale.dpapi.migrating"
+        leftover.write_text("orphan")
+        old_tmp = tmp_path / "orf-old-migrate-tmp.dpapi"
+        old_tmp.write_text("legacy orphan")
+        cs.dpapi_migrate_old_files()
+        assert not leftover.exists(), ".dpapi.migrating leftover not cleaned"
+        assert not old_tmp.exists(), "-migrate-tmp.dpapi leftover not cleaned"
+
+    def test_temp_file_never_matches_key_globs(self, tmp_path, monkeypatch):
+        """A .dpapi.migrating temp must not match anthropic-credit-*/orf-* globs."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        temp = tmp_path / "anthropic-credit-x.dpapi.migrating"
+        temp.write_text("mid-migration")
+        globs = ["anthropic-credit-*.dpapi", "orf-*.dpapi"]
+        matched = []
+        for pat in globs:
+            matched.extend(tmp_path.glob(pat))
+        assert temp not in matched, ".dpapi.migrating matched a key glob"
+
     def test_refuses_overwrite(self, tmp_path, monkeypatch):
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
         (tmp_path / "existing.dpapi").write_text("x")
