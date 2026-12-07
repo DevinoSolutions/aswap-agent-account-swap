@@ -38,8 +38,10 @@ from claude_swap.inbox import (
     CLAUDE_AI_HOST,
     SENDER_DOMAIN,
     InboxError,
+    extract_verification_code,
     from_anthropic,
     load_sources,
+    message_code,
     message_links,
     pick_link,
     text_links,
@@ -401,6 +403,23 @@ class GmailSource(_ApiSource):
         return None
 
 
+    def find_code(self, seen: set[str]) -> str | None:
+        for mid in self._ids():
+            if mid in seen:
+                continue
+            msg = _request(f"{GMAIL}/messages/{mid}?format=raw", token=self.access_token())
+            raw = msg.get("raw")
+            if not isinstance(raw, str):
+                continue
+            data = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+            if not from_anthropic(data):
+                continue
+            code = message_code(data)
+            if code:
+                return code
+        return None
+
+
 class OutlookSource(_ApiSource):
     def _refresh(self) -> dict:
         tenant = self.row.get("tenant") or "common"
@@ -433,6 +452,19 @@ class OutlookSource(_ApiSource):
             link = pick_link(text_links(body, host), account_email)
             if link:
                 return link
+        return None
+
+    def find_code(self, seen: set[str]) -> str | None:
+        for msg in self._recent():
+            if msg["id"] in seen:
+                continue
+            sender = json.dumps(msg.get("from") or {})
+            body = str((msg.get("body") or {}).get("content") or "")
+            if not (from_anthropic(sender) or from_anthropic(body)):
+                continue
+            code = extract_verification_code(body)
+            if code:
+                return code
         return None
 
 

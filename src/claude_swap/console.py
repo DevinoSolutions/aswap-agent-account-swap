@@ -585,8 +585,14 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
         await _nd_fill(tab, name_field, name)
         await _nd_click(tab, "[role=dialog] button[type=submit]", "Create key", 15)
         try:
-            return await _await_created(tab, post, org_uuid, name, timeout_s)
-        except (KeyRefused, KeyMayExist):
+            result = await _await_created(tab, post, org_uuid, name, timeout_s)
+        except KeyRefused as e:
+            if "action_verification_required" not in str(e):
+                raise
+            result = await _handle_email_verification(
+                tab, post, root, email, org_uuid, name, name_field, timeout_s,
+            )
+        except KeyMayExist:
             raise
         except (bs.BillingSessionError, ValueError) as e:
             raise KeyMayExist(
@@ -594,8 +600,104 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
                 f"without its secret: check aswap console status and delete it with "
                 f"aswap console revoke-key"
             ) from e
+        return result
     finally:
         await bs._nd_stop(browser)
+
+
+async def _handle_email_verification(
+    tab, post: dict, root: Path, email: str, org_uuid: str, name: str,
+    name_field: str, timeout_s: float,
+) -> dict:
+    """Complete the Console's email verification step, then retry key creation.
+
+    When the Console answers the create-key submit with 403
+    ``action_verification_required``, it shows a "Confirm it's you" dialog
+    that sends a 6-digit code to the account's email. This handler clicks
+    "Send code", reads the code from the forwarded inbox, types it in, and
+    lets the key creation proceed.
+    """
+    import asyncio
+
+    from claude_swap import inbox
+
+    log.info("Console asked for email verification on %s; reading code from inbox", email)
+    # 1. Snapshot the inboxes BEFORE clicking "Send code" so we only see new mail
+    sources = inbox.open_sources(root, log.info)
+    if not sources:
+        raise ConsoleError(
+            "the Console asked for email verification but no inbox is connected "
+            "(aswap inbox add google|outlook)")
+    snapshots = [s.snapshot() for s in sources]
+
+    # 2. Click "Send code"
+    await asyncio.sleep(1)
+    await _nd_click(tab, "button", "Send code", 15)
+    log.info("clicked Send code; waiting for the email to arrive")
+
+    # 3. Wait for the code input field to appear
+    for _ in range(15):
+        has_input = await tab.evaluate(
+            "JSON.stringify(!!document.querySelector("
+            "'[role=dialog] input[inputmode=numeric], [role=dialog] input[autocomplete=one-time-code],"
+            " [role=dialog] input[maxlength=\"6\"]'))"
+        )
+        if has_input == "true":
+            break
+        await asyncio.sleep(1)
+
+    # 4. Read the verification code from email
+    code = inbox.wait_for_code(sources, snapshots, timeout_s=90.0,
+                               out=log.info)
+    for s in sources:
+        s.close()
+    if not code:
+        raise ConsoleError(
+            "the Console's email verification code did not arrive within 90 s; "
+            "check that mail from mail.anthropic.com reaches the connected inbox"
+        )
+    log.info("received verification code (6 digits)")
+
+    # 5. Type the code
+    code_sel = (
+        "[role=dialog] input[inputmode=numeric],"
+        "[role=dialog] input[autocomplete=one-time-code],"
+        "[role=dialog] input[maxlength='6']"
+    )
+    await _nd_fill(tab, code_sel, code)
+
+    # 6. Click the submit/verify button
+    for label in ("Verify", "Submit", "Confirm", "Continue"):
+        spot = await tab.evaluate(
+            f"JSON.stringify({_CLICK_TARGET_JS}(['[role=dialog] button', {json.dumps(label)}]))"
+        )
+        if spot and spot != "null":
+            await _nd_click(tab, "[role=dialog] button", label, 15)
+            break
+
+    # 7. Wait for the page to process, then retry the key creation
+    await asyncio.sleep(3)
+    post.clear()
+
+    # The dialog may have closed; re-open and fill it
+    try:
+        await _nd_click(tab, "button", "Create key", 30)
+    except ConsoleError:
+        pass  # the dialog may still be open
+    try:
+        await _nd_click(tab, "[role=dialog] button", "Continue with an API key", 10)
+    except ConsoleError:
+        pass
+    try:
+        await _nd_fill(tab, name_field, name)
+    except ConsoleError:
+        pass
+    try:
+        await _nd_click(tab, "[role=dialog] button[type=submit]", "Create key", 15)
+    except ConsoleError:
+        pass
+
+    return await _await_created(tab, post, org_uuid, name, timeout_s)
 
 
 async def _await_created(tab, post: dict, org_uuid: str, name: str, timeout_s: float) -> dict:

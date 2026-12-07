@@ -175,6 +175,31 @@ def message_links(raw: bytes, host: str = CLAUDE_AI_HOST) -> list[str]:
     return found
 
 
+_VERIFY_CODE_RE = re.compile(r"\b(\d{6})\b")
+
+
+def extract_verification_code(text: str) -> str | None:
+    """The first 6-digit code in ``text``, or None."""
+    m = _VERIFY_CODE_RE.search(text)
+    return m.group(1) if m else None
+
+
+def message_code(raw: bytes) -> str | None:
+    """The first 6-digit verification code from an Anthropic RFC 822 message."""
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    for part in msg.walk():
+        if part.get_content_maintype() != "text":
+            continue
+        try:
+            text = part.get_content()
+        except (LookupError, ValueError):
+            continue
+        code = extract_verification_code(text)
+        if code:
+            return code
+    return None
+
+
 def from_anthropic(text: str | bytes) -> bool:
     """Sent by Anthropic, directly or as a forward (which keeps the original
     sender's address, or its mail.anthropic.com links, in the body)."""
@@ -286,6 +311,19 @@ class Inbox:
                 return link
         return None
 
+    def find_code(self, after_uid: int) -> str | None:
+        """Newest 6-digit verification code from Anthropic mail newer than ``after_uid``."""
+        for uid in reversed(self._uids(f"UID {after_uid + 1}:*")):
+            if uid <= after_uid:
+                continue
+            raw = self._fetch(uid)
+            if raw is None or not from_anthropic(raw):
+                continue
+            code = message_code(raw)
+            if code:
+                return code
+        return None
+
     def anthropic_count(self) -> int:
         """How many messages from Anthropic the inbox holds."""
         return len(self._uids(f'FROM "{SENDER_DOMAIN}"'))
@@ -309,6 +347,37 @@ def open_sources(root: Path, out) -> list:
         except InboxError as e:
             out(f"Login inbox {row['address']} unreachable ({e}) — skipping it.")
     return sources
+
+
+def wait_for_code(
+    sources: list,
+    snapshots: list,
+    *,
+    timeout_s: float = 120.0,
+    poll_s: float = 4.0,
+    stop=lambda: False,
+    out=lambda _m: None,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> str | None:
+    """Poll every source until one holds a 6-digit verification code; None on timeout."""
+    live = list(zip(sources, snapshots))
+    deadline = clock() + timeout_s
+    while live and not stop():
+        for pair in list(live):
+            source, snap = pair
+            try:
+                code = source.find_code(snap)
+            except InboxError as e:
+                out(f"Login inbox {source.address}: {e} — no longer watching it.")
+                live.remove(pair)
+                continue
+            if code:
+                return code
+        if clock() >= deadline:
+            return None
+        sleep(poll_s)
+    return None
 
 
 def wait_for_link(
