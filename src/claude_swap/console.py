@@ -584,7 +584,10 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
         # The name input is the dialog's only field with a placeholder ("my-dev-key"); it has
         # no type attribute, and the other inputs are the pickers' 1px hidden combobox inputs.
         name_field = "[role=dialog] input[placeholder]"
-        await _nd_click(tab, "[role=dialog] button", "Continue with an API key", 15)
+        try:
+            await _nd_click(tab, "[role=dialog] button", "Continue with an API key", 5)
+        except ConsoleError:
+            pass  # the identity-federation dialog may not appear on repeat visits
         await _nd_fill(tab, name_field, name)
         await _nd_click(tab, "[role=dialog] button[type=submit]", "Create key", 15)
         try:
