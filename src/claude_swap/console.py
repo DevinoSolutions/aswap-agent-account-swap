@@ -1532,12 +1532,13 @@ def dpapi_encrypt_key(raw_key: str, name: str) -> Path:
     _DPAPI_DIR.mkdir(parents=True, exist_ok=True)
     escaped_dest = str(dest).replace("'", "''")
     done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command",
-         "Add-Type -AssemblyName System.Security; "
-         "$b = [System.Text.Encoding]::UTF8.GetBytes($input); "
-         "$enc = [System.Security.Cryptography.ProtectedData]::"
-         "Protect($b, $null, 'CurrentUser'); "
-         f"[IO.File]::WriteAllBytes('{escaped_dest}', $enc)"],
+        ["powershell.exe", "-NoProfile", "-Command",
+         "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+         "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+         "$plain = [Console]::In.ReadToEnd(); "
+         "$ss = ConvertTo-SecureString $plain -AsPlainText -Force; "
+         "$hex = ConvertFrom-SecureString $ss; "
+         f"Set-Content -Path '{escaped_dest}' -Value $hex -NoNewline -Encoding UTF8"],
         input=raw_key, capture_output=True, text=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -1885,11 +1886,13 @@ def dpapi_decrypt_key(name: str) -> str:
     dest = _DPAPI_DIR / f"{name}.dpapi"
     escaped = str(dest).replace("'", "''")
     done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command",
-         "Add-Type -AssemblyName System.Security; "
-         f"$b = [IO.File]::ReadAllBytes('{escaped}'); "
-         "$p = [System.Security.Cryptography.ProtectedData]::Unprotect($b, $null, 'CurrentUser'); "
-         "[Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($p))"],
+        ["powershell.exe", "-NoProfile", "-Command",
+         "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+         "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+         f"$ss = (Get-Content '{escaped}' -Raw).Trim() | ConvertTo-SecureString; "
+         "$p = [Runtime.InteropServices.Marshal]::PtrToStringBSTR("
+         "[Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)); "
+         "[Console]::Out.Write($p)"],
         capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     raw = done.stdout.strip()

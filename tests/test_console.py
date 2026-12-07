@@ -743,6 +743,27 @@ class TestDpapiEncrypt:
         assert dest.exists()
         assert dest.suffix == ".dpapi"
         assert dest.read_bytes() != b"sk-ant-api03-TEST"
+        got = cs.dpapi_decrypt_key("test-key")
+        assert got == "sk-ant-api03-TEST"
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_dpapi_file_is_convertto_securestring_compatible(self, tmp_path, monkeypatch):
+        """The file must be readable by ConvertTo-SecureString (copy-secret.ps1)."""
+        import subprocess
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        cs.dpapi_encrypt_key("roundtrip-test-value", "compat-key")
+        path = str(tmp_path / "compat-key.dpapi").replace("'", "''")
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             "$env:PSModulePath = \"$env:USERPROFILE\\Documents\\WindowsPowerShell\\Modules;"
+             "$env:ProgramFiles\\WindowsPowerShell\\Modules;$PSHOME\\Modules\"; "
+             f"$ss = (Get-Content '{path}' -Raw).Trim() | ConvertTo-SecureString; "
+             "$p = [Runtime.InteropServices.Marshal]::PtrToStringBSTR("
+             "[Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)); "
+             "[Console]::Out.Write($p)"],
+            capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0, f"ConvertTo-SecureString failed: {r.stderr}"
+        assert r.stdout == "roundtrip-test-value"
 
     def test_refuses_overwrite(self, tmp_path, monkeypatch):
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
