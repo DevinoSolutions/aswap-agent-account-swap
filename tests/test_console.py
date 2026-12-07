@@ -836,9 +836,22 @@ class TestDpapiEncrypt:
         assert not (tmp_path / "empty-key.dpapi").exists()
 
     @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_empty_key_caught_by_stop_alone(self, tmp_path, monkeypatch):
+        """$ErrorActionPreference='Stop' in the PowerShell script catches an
+        empty input before the post-write verification runs.  Monkeypatches
+        dpapi_decrypt_key so the verify path is unreachable."""
+        monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
+        def _boom(_name):
+            raise RuntimeError("verify-after-write should not run for an empty key")
+        monkeypatch.setattr(cs, "dpapi_decrypt_key", _boom)
+        with pytest.raises(cs.ConsoleError):
+            cs.dpapi_encrypt_key("", "stop-alone")
+        assert not (tmp_path / "stop-alone.dpapi").exists()
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
     def test_migrate_rewrites_old_format_atomically(self, tmp_path, monkeypatch):
-        """Migration writes .dpapi.new, verifies, then os.replace — the original
-        always exists at every point."""
+        """Migration writes a .dpapi.migrating temp, verifies it, then
+        os.replace() overwrites the original — the original always exists."""
         monkeypatch.setattr(cs, "_DPAPI_DIR", tmp_path)
         secret = "sk-ant-api03-MIGRATE-TEST"
         escaped = str(tmp_path / "anthropic-credit-migrate.dpapi").replace("'", "''")
@@ -857,7 +870,7 @@ class TestDpapiEncrypt:
         assert migrated == [("anthropic-credit-migrate", "migrated")]
         got = cs.dpapi_decrypt_key("anthropic-credit-migrate")
         assert got == secret
-        assert not (tmp_path / "anthropic-credit-migrate-migrate-tmp.dpapi").exists()
+        assert not (tmp_path / "anthropic-credit-migrate.dpapi.migrating").exists()
 
     @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
     def test_migrate_reports_ok_for_hex_files(self, tmp_path, monkeypatch):
