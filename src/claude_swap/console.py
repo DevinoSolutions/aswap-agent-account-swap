@@ -533,9 +533,12 @@ async def _nd_ensure_hcaptcha_token(tab, timeout_s: float = 15.0) -> None:
         "})()"
     )
     for attempt in range(3):
-        result = await tab.evaluate(f"JSON.stringify(await {js})")
-        result = (result or "").strip('"')
-        if result.isdigit() and int(result) > 100:
+        try:
+            result = await tab.evaluate(f"JSON.stringify(await {js})")
+        except Exception:  # noqa: BLE001
+            result = None
+        text = str(result).strip('"') if isinstance(result, str) else ""
+        if text.isdigit() and int(text) > 100:
             return
         await asyncio.sleep(2)
     # Not fatal: the page may handle it on its own during submit.
