@@ -2044,7 +2044,8 @@ def fetch_prod_paid_keys() -> list[dict] | None:
     admin = _proxy_admin_key()
     if not admin:
         return None
-    headers = {"Authorization": f"Bearer {admin}", "Accept": "application/json",
+    headers = {"Authorization": f"Bearer {admin}", "x-api-key": admin,
+               "Accept": "application/json",
                "User-Agent": "aswap-console-credit"}
     try:
         status, text = bs._http_get(_proxy_base() + _PROXY_PAID_STATUS, headers, 30.0)
@@ -2151,7 +2152,8 @@ def push_paid_key(raw_key: str, *, label: str, org: str, expires_at: str | None,
                     "expires_at": expires_at, "grant_usd": grant_usd, "by": "aswap claim-due"}
     if credit_usd is not None and grant_usd is not None:
         fields["credit_usd"] = max(0.0, min(float(credit_usd), float(grant_usd)))
-    headers = {"Authorization": f"Bearer {admin}", "Content-Type": "application/json",
+    headers = {"Authorization": f"Bearer {admin}", "x-api-key": admin,
+               "Content-Type": "application/json",
                "Accept": "application/json", "User-Agent": "aswap-claim-due"}
     try:
         status, text = bs._http_get(url, headers, 60.0, json.dumps(fields))
@@ -2562,7 +2564,8 @@ def send_mail_notice(subject: str, body: str, kind: str) -> str:
     admin = _proxy_admin_key()
     if not admin:
         return "pending"
-    headers = {"Authorization": f"Bearer {admin}", "Content-Type": "application/json",
+    headers = {"Authorization": f"Bearer {admin}", "x-api-key": admin,
+               "Content-Type": "application/json",
                "Accept": "application/json", "User-Agent": "aswap-claim-due"}
     payload = json.dumps({"subject": subject[:150], "body": body[:4000], "kind": kind})
     try:
