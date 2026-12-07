@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import types
 from pathlib import Path
 from unittest.mock import patch
 
@@ -115,3 +116,10 @@ class TestSwitchRefusesDeadLogin:
     def test_a_healthy_login_is_not_refused(self, temp_home):
         sw = self._sw(temp_home)
         assert sw._login_is_dead(sw._get_sequence_data(), "2") is False
+
+
+class TestProcessCommandlinesNoneGuard:
+    def test_none_stdout_returns_empty(self, monkeypatch):
+        result = types.SimpleNamespace(stdout=None)
+        monkeypatch.setattr(bs.subprocess, "run", lambda *a, **kw: result)
+        assert bs._process_commandlines() == []

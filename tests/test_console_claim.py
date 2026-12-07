@@ -314,6 +314,7 @@ class TestPushProxy:
         (sent,) = seen
         assert sent["url"] == "https://proxyai.devino.ca/api/admin/paid-keys"
         assert sent["headers"]["Authorization"] == f"Bearer {FAKE_ADMIN}"
+        assert sent["headers"]["x-api-key"] == FAKE_ADMIN
         assert sent["body"] == {"key": FAKE_KEY, "label": "cool", "org": API_ORG, "by": "aswap claim-due",
                                 "expires_at": "2027-01-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 187.5}
 
@@ -2034,3 +2035,57 @@ class TestFlappingAndResolve:
         assert [n[1] for n in _sent("resolve")] == ["wid-1"]
         (rec,) = w.claims()[cs.NOTICES_KEY].values()
         assert rec["resolved"] == "no id" and "widgetId" not in rec
+
+
+class TestVerifyKeyWorks:
+    def test_a_401_returns_false(self, monkeypatch):
+        from io import BytesIO
+        import urllib.error
+
+        def raise_401(*a, **kw):
+            raise urllib.error.HTTPError("url", 401, "Unauthorized", {}, BytesIO(b""))
+
+        monkeypatch.setattr(cs.urllib.request, "urlopen", raise_401)
+        ok, reason = cs._verify_key_works("sk-ant-fake-test-key")
+        assert ok is False
+        assert "401" in reason
+
+    def test_a_200_returns_true(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.read.return_value = b'{"content":[{"text":"hi"}]}'
+        mock_resp.__enter__ = lambda s: s
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        monkeypatch.setattr(cs.urllib.request, "urlopen", lambda *a, **kw: mock_resp)
+        ok, reason = cs._verify_key_works("sk-ant-fake-test-key")
+        assert ok is True
+        assert "200" in reason
+
+    def test_key_is_never_in_the_reason(self, monkeypatch):
+        from io import BytesIO
+        import urllib.error
+        key = "sk-ant-secret-do-not-leak-this-" + "x" * 60
+
+        def raise_422(*a, **kw):
+            raise urllib.error.HTTPError("url", 422, "Bad", {}, BytesIO(key.encode()))
+
+        monkeypatch.setattr(cs.urllib.request, "urlopen", raise_422)
+        ok, reason = cs._verify_key_works(key)
+        assert ok is False
+        assert key not in reason
+
+
+class TestClaimPushVerifiesKey:
+    def test_a_pushed_key_that_fails_verification_is_deleted(self, monkeypatch):
+        monkeypatch.setattr(cs, "dpapi_decrypt_key", lambda _name: FAKE_KEY)
+        monkeypatch.setattr(cs, "push_paid_key", lambda *a, **kw: cs.PushResult("pushed", "HTTP 201", True, ""))
+        monkeypatch.setattr(cs, "_verify_key_works", lambda _key: (False, "HTTP 401"))
+        deleted: list = []
+        monkeypatch.setattr(cs, "_proxy_delete_key", lambda fp8: (deleted.append(fp8), True)[-1])
+        claim = {"dpapi": "test-dpapi", "keySha8": FP8}
+        with pytest.raises(cs.ConsoleError, match="Anthropic refused"):
+            cs._claim_push("test@test.com", claim)
+        assert deleted == [FP8]
+        assert "pushed" not in claim

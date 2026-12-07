@@ -41,6 +41,8 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
@@ -2185,6 +2187,37 @@ def push_paid_key(raw_key: str, *, label: str, org: str, expires_at: str | None,
     return PushResult("retry" if status >= 500 or status == 429 else "failed", why)
 
 
+def _verify_key_works(raw_key: str) -> tuple[bool, str]:
+    """One minimal Anthropic API call. Returns (ok, reason). Never prints the key."""
+    try:
+        body = json.dumps({"model": "claude-haiku-5-5", "max_tokens": 1,
+                           "messages": [{"role": "user", "content": "hi"}]}).encode()
+        req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body,
+                                     headers={"x-api-key": raw_key, "anthropic-version": "2023-06-01",
+                                              "content-type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return True, f"HTTP {resp.status}"
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}"
+    except Exception as e:
+        return False, str(e)[:80]
+
+
+def _proxy_delete_key(fp8: str) -> bool:
+    """DELETE a key from the proxy store by fp8. Returns True on success."""
+    admin = _proxy_admin_key()
+    if not admin:
+        return False
+    url = _proxy_base() + _PROXY_PAID_KEYS + f"/{fp8}"
+    req = urllib.request.Request(url, method="DELETE",
+                                 headers={"x-api-key": admin, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        return False
+
+
 def _credit_user(email: str) -> str:
     return email.split("@")[0]
 
@@ -2336,6 +2369,12 @@ def _claim_push(email: str, claim: dict) -> tuple[bool, str]:
         credit_usd=claim.get("creditUsd"),
     )
     if pushed.result == "pushed":
+        ok, verify_why = _verify_key_works(raw)
+        if not ok:
+            _proxy_delete_key(claim["keySha8"])
+            raise ConsoleError(
+                f"key was stored on the proxy but Anthropic refused it ({verify_why}); "
+                "deleted from proxy — the key may be revoked or the org has no credit")
         claim.update(pushed=True, pushedSha8=claim["keySha8"], pushedAt=bs._now_iso(),
                      prodUsable=pushed.usable, prodWhy=pushed.usable_why)
         claim.pop("pushPending", None)
