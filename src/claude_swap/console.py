@@ -595,6 +595,7 @@ async def _nd_ensure_hcaptcha_token(tab, timeout_s: float = 15.0) -> None:
 
 async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str, other_orgs: set[str],
                          name: str, chrome: str | None, timeout_s: float) -> dict:
+    import asyncio
     import base64
     import urllib.parse
 
@@ -644,7 +645,7 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
         tab.add_handler(cdp.network.RequestWillBeSent, on_request)
         tab.add_handler(cdp.fetch.RequestPaused, on_paused)
         await tab.send(cdp.network.enable())
-        await tab.get(base + "/settings/keys")
+        await tab.get(base + "/settings/keys?organization=" + org_uuid)
         # A page in a background window lays its buttons out zero-sized.
         await tab.send(cdp.page.bring_to_front())
         await tab.send(cdp.emulation.set_focus_emulation_enabled(enabled=True))
