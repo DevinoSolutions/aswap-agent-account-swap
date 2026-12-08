@@ -413,6 +413,25 @@ _CHALLENGE_JS = (
     ".filter(f => /hcaptcha\\.com.*frame=challenge/i.test(f.src || '')).some(shown); })()"
 )
 _ORG_IN_PATH = re.compile(r"/organizations/([0-9a-f-]{36})/")
+# Every visible, enabled element of ``sel`` whose trimmed text IS ``text``
+# (not contains): a click that makes something permanent must hit one target.
+_EXACT_TARGETS_JS = (
+    "(([sel, text]) => [...document.querySelectorAll(sel)]"
+    ".filter(e => (e.textContent || '').replace(/\\s+/g, ' ').trim() === text)"
+    ".map(e => [e, e.getBoundingClientRect()])"
+    ".filter(([e, r]) => r.width > 0 && r.height > 0 && !e.disabled && e.getAttribute('aria-disabled') !== 'true')"
+    ".map(([e, r]) => [r.x + r.width / 2, r.y + r.height / 2]))"
+)
+
+
+def _require_org_list(orgs: object) -> list[dict]:
+    """The Console's org list, trusted only when it is one: every account has
+    at least its claude.ai chat org, so an empty or non-list answer is a read
+    that failed, never "no orgs" (an org made on a bad read cannot be undone)."""
+    if not isinstance(orgs, list) or not orgs:
+        raise ConsoleError("the Console's organization list came back empty or unreadable; "
+                           "nothing was created (run it again)")
+    return orgs
 
 
 async def _nd_click(tab, selector: str, text: str, timeout_s: float) -> None:
@@ -507,6 +526,36 @@ async def _nd_fill(tab, selector: str, text: str) -> None:
 
 def _is_create_request(method: str, url: str) -> bool:
     return method == "POST" and "/api/console/organizations/" in url and url.split("?")[0].endswith("/api_keys")
+
+
+async def _nd_click_exact(tab, selector: str, text: str, timeout_s: float) -> None:
+    """A real mouse click on the ONE visible ``selector`` whose text is exactly
+    ``text``; none or several (after it sits still) is an error, never a guess."""
+    import asyncio
+
+    from nodriver import cdp
+
+    deadline = time.monotonic() + timeout_s
+    last = None
+    while True:
+        found = await tab.evaluate(f"JSON.stringify({_EXACT_TARGETS_JS}({json.dumps([selector, text])}))")
+        spots = json.loads(found) if isinstance(found, str) else None
+        if isinstance(spots, list) and spots:
+            if spots == last:
+                break
+            last = spots
+        else:
+            last = None
+        if time.monotonic() > deadline:
+            raise ConsoleError(f"the Console page showed no '{text}' to press")
+        await asyncio.sleep(0.4)
+    if len(last) != 1:
+        raise ConsoleError(f"the Console page showed {len(last)} '{text}' controls; nothing was pressed")
+    x, y = last[0]
+    for kind in ("mousePressed", "mouseReleased"):
+        await tab.send(cdp.input_.dispatch_mouse_event(
+            type_=kind, x=x, y=y, button=cdp.input_.MouseButton.LEFT, click_count=1,
+        ))
 
 
 async def _nd_ensure_hcaptcha_token(tab, timeout_s: float = 15.0) -> None:
@@ -789,6 +838,103 @@ def create_key(root: Path, email: str, session_key: str, org_uuid: str, name: st
     return bs._nd_run(_nd_create_key(
         root, email, session_key, org_uuid, set(other_orgs or ()), name, chrome, timeout_s,
     ))
+
+
+_ORG_CREATE_PATTERN = "*/api/accounts/*/organizations/create*"
+
+
+async def _nd_create_org(root: Path, email: str, session_key: str, chrome: str | None,
+                         timeout_s: float) -> dict:
+    """The Console's own onboarding: platform.claude.com/create, "Individual".
+
+    An account whose only org is its claude.ai chat org lands on
+    /org-discovery ("Join your team"), and claude.ai then offers no org to link
+    the plan's API credit to. Choosing "Individual" on /create sends
+    ``POST /api/accounts/<account>/organizations/create`` with
+    ``{name, is_individual, client_attestation}`` at once (the attestation is
+    the page's own, so this stays a browser step). Returns the answer's org.
+    """
+    import asyncio
+    import base64
+    import urllib.parse
+
+    from nodriver import cdp
+
+    base = endpoints.console_base()
+    profile = console_site().profile(root, email)
+    profile.mkdir(parents=True, exist_ok=True)
+    browser = await bs.start_browser(profile, bs.find_chrome(chrome), email)
+    try:
+        await browser.cookies.set_all([cdp.network.CookieParam(
+            name="sessionKey", value=session_key, domain=urllib.parse.urlsplit(base).hostname or "",
+            path="/", secure=base.startswith("https"), http_only=True,
+            same_site=cdp.network.CookieSameSite.LAX,
+            expires=cdp.network.TimeSinceEpoch(time.time() + 30 * 86400),
+        )])
+        tab = await browser.get("about:blank")
+        post: dict = {}
+
+        async def on_paused(ev) -> None:
+            try:
+                if ev.request.method == "POST" and "/organizations/create" in ev.request.url:
+                    post["count"] = post.get("count", 0) + 1
+                if (ev.request.method == "POST" and "/organizations/create" in ev.request.url
+                        and not post.get("done")):
+                    entry = {"status": ev.response_status_code or 0}
+                    try:
+                        raw, encoded = await tab.send(cdp.fetch.get_response_body(request_id=ev.request_id))
+                        entry["body"] = base64.b64decode(raw).decode("utf-8") if encoded else raw
+                    except Exception:  # noqa: BLE001 - reported below as an unreadable answer
+                        entry["body"] = None
+                    post.update(entry, done=True)
+            finally:
+                with contextlib.suppress(Exception):
+                    await tab.send(cdp.fetch.continue_request(request_id=ev.request_id))
+
+        tab.add_handler(cdp.fetch.RequestPaused, on_paused)
+        await tab.get(base + "/create")
+        await tab.send(cdp.page.bring_to_front())
+        await tab.send(cdp.emulation.set_focus_emulation_enabled(enabled=True))
+        with contextlib.suppress(Exception):
+            await tab.send(cdp.page.set_web_lifecycle_state(state="active"))
+        await tab.send(cdp.fetch.enable(patterns=[cdp.fetch.RequestPattern(
+            url_pattern=_ORG_CREATE_PATTERN, request_stage=cdp.fetch.RequestStage.RESPONSE,
+        )]))
+        await _nd_ensure_hcaptcha_token(tab)
+        # Read again right before the click: an org made meanwhile (another run,
+        # a person) must stop this one, since a second org cannot be undone.
+        if api_orgs(_require_org_list(fetch_console_orgs(session_key))):
+            raise ConsoleError("the account has an API org now; nothing was created")
+        await _nd_click_exact(tab, "button,[role=button],[role=radio]", "Individual", 45)
+        deadline = time.monotonic() + timeout_s
+        while not post.get("done"):
+            if time.monotonic() > deadline:
+                raise ConsoleError(
+                    "the Console sent no organization-create request after 'Individual' was "
+                    "pressed; check aswap console status before running this again"
+                )
+            await asyncio.sleep(0.5)
+        await asyncio.sleep(2)  # a page-level retry would show up here
+        if post.get("count", 0) > 1:
+            raise ConsoleError(f"the Console sent {post['count']} organization-create requests; "
+                               "check aswap console status for a second org")
+        status, body = post.get("status", 0), post.get("body")
+        if not 200 <= status < 300:
+            raise ConsoleError(f"the Console refused to create the org (HTTP {status}): "
+                               f"{(body or '')[:200]}")
+        try:
+            made = json.loads(body or "{}")
+        except ValueError:
+            made = {}
+        return made if isinstance(made, dict) else {}
+    finally:
+        await bs._nd_stop(browser)
+
+
+def create_org(root: Path, email: str, session_key: str, *, chrome: str | None = None,
+               timeout_s: float = 60.0) -> dict:
+    """Create the account's Individual API org through the Console's onboarding."""
+    return bs._nd_run(_nd_create_org(root, email, session_key, chrome, timeout_s))
 
 
 def archive_key(session_key: str, org_uuid: str, key_id: str, workspace: str = "default") -> object:
@@ -1790,6 +1936,46 @@ def _revoke_key(sw, args) -> None:
 # After a link is sent, claude.ai's own state is read until it says "linked".
 _CONFIRM_TRIES = 5
 _CONFIRM_WAIT_S = 3.0
+
+
+def _wait_for_api_org(session_key: str, timeout_s: float = 30.0) -> list[dict]:
+    """The account's API orgs once the Console lists the new one (it can lag)."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        with contextlib.suppress(bs.BillingSessionError, ValueError):
+            found = api_orgs(fetch_console_orgs(session_key))
+            if found:
+                return found
+        if time.monotonic() > deadline:
+            return []
+        time.sleep(2)
+
+
+def _create_org(sw, args) -> None:
+    """``aswap console create-org``: the Individual API org a plan's credit links to."""
+    num, email, _org = sw.resolve_account(args.account)
+    if _excluded(num):
+        raise ConsoleError(f"account {num} is excluded from Console automation")
+    key, orgs = _session_for(sw, email, args)
+    have = api_orgs(_require_org_list(orgs))
+    if have:
+        names = ", ".join(f"{o.get('name')} ({str(o.get('uuid', ''))[:8]})" for o in have)
+        print(f"  {num}: {email}  already has an API org: {names}; nothing to create")
+        return
+    print(f"  {num}: {email}  has no Console API org (claude.ai offers nothing to link its credit to)")
+    print("     create: an Individual org through platform.claude.com/create ('Individual')")
+    if not args.yes:
+        print(dimmed("     dry run: nothing sent; add --yes to create it"))
+        return
+    with _claim_lock(sw.backup_dir):  # never beside a claim-due that could make one too
+        made = create_org(sw.backup_dir, email, key, chrome=args.chrome)
+    after = _wait_for_api_org(key)
+    if not after:
+        raise ConsoleError("the Console answered the create, but lists no API org yet; "
+                           "run aswap console status in a minute")
+    names = ", ".join(f"{o.get('name')} ({str(o.get('uuid', ''))[:8]})" for o in after)
+    print(f"     created: {names}" + (f" [{made.get('uuid', '')[:8]}]" if made.get("uuid") else ""))
+    print(dimmed(f"     next: aswap console link-credit {num} --org auto --yes"))
 
 
 def _excluded(num: object) -> bool:
@@ -2993,6 +3179,9 @@ def _claim_one(sw, num: str, email: str, org: str, args, claims: dict, ctx: dict
     if not args.yes:
         if not has_console:
             return f"ELIGIBLE: would sign in to the Console, link its own org (--org auto), {plan}"
+        ckey, corgs = _console_orgs(sw.backup_dir, email, auto_login=False)
+        if ckey is not None and not api_orgs(corgs):
+            return (f"ELIGIBLE: would create its Individual Console org (none yet), link it, {plan}")
         pick = _pick_link_org(sw, email, state, "auto", auto_login=False)
         return f"ELIGIBLE: would link {pick['name']} ({pick['id']}), {plan}"
     if not has_console:
@@ -3001,6 +3190,20 @@ def _claim_one(sw, num: str, email: str, org: str, args, claims: dict, ctx: dict
         if ctx["logins"]:
             time.sleep(LOGIN_PACE_S)
         ctx["logins"] += 1
+    ckey, corgs = _console_orgs(sw.backup_dir, email, auto_login=not ctx["no_login"],
+                                chrome=args.chrome, out=ctx["out"])
+    if ckey is not None and not api_orgs(_require_org_list(corgs)):
+        # No API org yet (the Console onboarding was never done): claude.ai has
+        # nothing to link the credit to, so make the Individual org first.
+        # (claim-due --yes already holds _claim_lock.)
+        ctx["out"](dimmed("     no Console API org; creating its Individual org"))
+        create_org(sw.backup_dir, email, ckey, chrome=args.chrome)
+        new_ids = {o["uuid"] for o in _wait_for_api_org(ckey)}
+        for _ in range(15):  # claude.ai can list the new org a little after the Console
+            state = fetch_credit_link(key, org, candidates=True)
+            if any(c.get("id") in new_ids for c in state.candidates):
+                break
+            time.sleep(2)
     pick = _pick_link_org(sw, email, state, "auto", auto_login=not ctx["no_login"],
                           chrome=args.chrome, out=ctx["out"])
     # Noted before the link is sent: if this run dies mid-link, the next one knows the link is ours.
@@ -3262,6 +3465,12 @@ def console_command(argv: list[str]) -> None:
     p.add_argument("--org", metavar="UUID", help="Console org (default: the credit-linked or only one)")
     p.add_argument("--no-login", action="store_true")
     p.add_argument("--chrome", metavar="PATH")
+    p = sub.add_parser("create-org", help="create the account's Individual API org (the Console "
+                       "onboarding), so the plan's credit has an org to link to")
+    p.add_argument("account", metavar="NUM|EMAIL")
+    p.add_argument("--yes", action="store_true", help="create it (without: say what would be done)")
+    p.add_argument("--no-login", action="store_true")
+    p.add_argument("--chrome", metavar="PATH")
     p = sub.add_parser("revoke-key", help="delete an API key (by id or name)")
     p.add_argument("account", metavar="NUM|EMAIL")
     p.add_argument("key", metavar="KEY_ID|NAME")
@@ -3321,7 +3530,7 @@ def console_command(argv: list[str]) -> None:
     try:
         sw = _switcher(args.debug)
         {"status": _status, "credit": _credit_dashboard, "create-key": _create_key,
-         "revoke-key": _revoke_key, "link-credit": _link_credit,
+         "revoke-key": _revoke_key, "link-credit": _link_credit, "create-org": _create_org,
          "extract-keys": _extract_keys, "claim-due": _claim_due,
          "migrate-dpapi": _migrate_dpapi}[args.action](sw, args)
     except bs.LoginWall as e:
