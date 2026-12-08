@@ -595,6 +595,7 @@ async def _nd_ensure_hcaptcha_token(tab, timeout_s: float = 15.0) -> None:
 
 async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str, other_orgs: set[str],
                          name: str, chrome: str | None, timeout_s: float) -> dict:
+    import asyncio
     import base64
     import urllib.parse
 
@@ -644,7 +645,7 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
         tab.add_handler(cdp.network.RequestWillBeSent, on_request)
         tab.add_handler(cdp.fetch.RequestPaused, on_paused)
         await tab.send(cdp.network.enable())
-        await tab.get(base + "/settings/keys")
+        await tab.get(base + "/settings/keys?organization=" + org_uuid)
         # A page in a background window lays its buttons out zero-sized.
         await tab.send(cdp.page.bring_to_front())
         await tab.send(cdp.emulation.set_focus_emulation_enabled(enabled=True))
@@ -668,10 +669,14 @@ async def _nd_create_key(root: Path, email: str, session_key: str, org_uuid: str
         # The name input is the dialog's only field with a placeholder ("my-dev-key"); it has
         # no type attribute, and the other inputs are the pickers' 1px hidden combobox inputs.
         name_field = "[role=dialog] input[placeholder]"
-        try:
-            await _nd_click(tab, "[role=dialog] button", "Continue with an API key", 5)
-        except ConsoleError:
-            pass  # the identity-federation dialog may not appear on repeat visits
+        for gate_label in ("Somewhere else", "Continue with an API key"):
+            try:
+                await _nd_click(tab, "[role=dialog] button, [role=dialog] h2, [role=dialog] [role=button]",
+                                gate_label, 5)
+                await asyncio.sleep(1)
+                break
+            except ConsoleError:
+                continue
         await _nd_fill(tab, name_field, name)
         await _nd_ensure_hcaptcha_token(tab)
         await _nd_click(tab, "[role=dialog] button[type=submit]", "Create key", 15)
@@ -775,10 +780,13 @@ async def _handle_email_verification(
         await _nd_click(tab, "button", "Create key", 30)
     except ConsoleError:
         pass  # the dialog may still be open
-    try:
-        await _nd_click(tab, "[role=dialog] button", "Continue with an API key", 10)
-    except ConsoleError:
-        pass
+    for gate_label in ("Somewhere else", "Continue with an API key"):
+        try:
+            await _nd_click(tab, "[role=dialog] button, [role=dialog] h2, [role=dialog] [role=button]",
+                            gate_label, 5)
+            break
+        except ConsoleError:
+            continue
     try:
         await _nd_fill(tab, name_field, name)
     except ConsoleError:
