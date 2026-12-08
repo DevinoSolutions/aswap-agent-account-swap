@@ -2092,6 +2092,9 @@ class TestClaimPushVerifiesKey:
         assert "pushed" not in claim
 
 
+CHAT_ONLY = [{"uuid": "chat-1", "name": "a@x.com's Organization", "capabilities": ["chat", "claude_max"]}]
+
+
 class TestCreateOrg:
     """An account whose Console onboarding was never done has no API org, so
     claude.ai offers nothing to link its credit to (#16 melodymix_ost,
@@ -2103,7 +2106,7 @@ class TestCreateOrg:
         made = {"done": False}
 
         def console_orgs(root, email, *, auto_login, chrome=None, out=print):
-            return "console-sk", (OWN_ORGS if made["done"] else [])
+            return "console-sk", (OWN_ORGS if made["done"] else CHAT_ONLY)
 
         def create_org(root, email, ckey, *, chrome=None, timeout_s=60.0):
             w.orgs_made.append(email)
@@ -2112,7 +2115,7 @@ class TestCreateOrg:
 
         monkeypatch.setattr(cs, "_console_orgs", console_orgs)
         monkeypatch.setattr(cs, "create_org", create_org)
-        monkeypatch.setattr(cs, "fetch_console_orgs", lambda key: OWN_ORGS if made["done"] else [])
+        monkeypatch.setattr(cs, "fetch_console_orgs", lambda key: OWN_ORGS if made["done"] else CHAT_ONLY)
         return w
 
     def test_claim_due_creates_the_missing_org_then_links_and_keys_it(self, tmp_path, monkeypatch):
@@ -2153,3 +2156,39 @@ class TestCreateOrg:
         monkeypatch.setattr(cs, "create_org", lambda *a, **k: made.append(1) or {})
         cs._create_org(w.sw, SimpleNamespace(account="1", yes=True, no_login=False, chrome=None))
         assert made == [] and "already has an API org" in capsys.readouterr().out
+
+    def test_an_empty_or_unreadable_org_list_creates_nothing(self, tmp_path, monkeypatch):
+        # Every account has at least its claude.ai chat org, so [] is a failed read,
+        # never "no API org": an org made on a bad read cannot be undone.
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        made = []
+        monkeypatch.setattr(cs, "create_org", lambda *a, **k: made.append(1) or {})
+        for bad in ([], {"error": "x"}):
+            monkeypatch.setattr(cs, "_console_orgs", lambda *a, bad=bad, **k: ("console-sk", bad))
+            with pytest.raises(cs.ConsoleError, match="empty or unreadable"):
+                cs._create_org(w.sw, SimpleNamespace(account="1", yes=True, no_login=False, chrome=None))
+        assert made == []
+
+    def test_claim_due_never_creates_an_org_on_an_empty_read(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        made = []
+        monkeypatch.setattr(cs, "create_org", lambda *a, **k: made.append(1) or {})
+        monkeypatch.setattr(cs, "_console_orgs", lambda *a, **k: ("console-sk", []))
+        with pytest.raises(SystemExit):
+            w.run()
+        assert made == [] and w.linked == []
+        got = capsys.readouterr()
+        assert "empty or unreadable" in got.out + got.err
+
+    def test_the_command_will_not_run_beside_a_claim_due(self, tmp_path, monkeypatch):
+        w = self._no_org_world(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        (tmp_path / cs._CLAIM_LOCK).write_text("12345")
+        monkeypatch.setattr(cs, "_lock_is_stale", lambda path: False)
+        with pytest.raises(cs.ConsoleError, match="claim-due is running"):
+            cs._create_org(w.sw, SimpleNamespace(account="1", yes=True, no_login=False, chrome=None))
+        assert w.orgs_made == []
+
+    def test_the_click_target_matches_the_whole_label_only(self):
+        # "Individual" must not hit e.g. "Individual or team? Learn more".
+        assert "=== text" in cs._EXACT_TARGETS_JS and "includes" not in cs._EXACT_TARGETS_JS
+
