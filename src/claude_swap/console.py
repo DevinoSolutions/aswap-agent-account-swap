@@ -2060,6 +2060,8 @@ def dpapi_decrypt_key(name: str) -> str:
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     raw = done.stdout.strip()
+    if not raw.isascii():
+        raw = ""  # a mis-decoded read (U+FFFD) is never handed out as a key
     if done.returncode == 0 and raw:
         return raw
     raw = _dpapi_decrypt_raw_protecteddata(dest)
@@ -2085,6 +2087,8 @@ def _dpapi_decrypt_raw_protecteddata(dest: Path) -> str | None:
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     raw = done.stdout.strip()
+    if not raw.isascii():
+        raw = ""  # a mis-decoded read (U+FFFD) is never handed out as a key
     return raw if done.returncode == 0 and raw else None
 
 
@@ -2360,7 +2364,9 @@ def _proxy_delete_key(fp8: str) -> bool:
         return False
     url = _proxy_base() + _PROXY_PAID_KEYS + f"/{fp8}"
     req = urllib.request.Request(url, method="DELETE",
-                                 headers={"x-api-key": admin, "Accept": "application/json"})
+                                 headers={"x-api-key": admin, "Accept": "application/json",
+                                          # urllib's default UA gets Cloudflare 1010
+                                          "User-Agent": "aswap-proxy-delete"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return 200 <= resp.status < 300

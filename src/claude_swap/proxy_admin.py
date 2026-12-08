@@ -18,7 +18,7 @@ from pathlib import Path
 _FP8_RE = re.compile(r"^[0-9a-f]{8}$")
 
 DEFAULT_PROXY_URL = "https://proxyai.devino.ca"
-USER_AGENT = "aswap-proxy-admin/1 (+https://github.com/DevinoSolutions)"
+USER_AGENT = "aswap-proxy-admin"
 ADMIN_KEY_DPAPI_NAME = "free-tools-proxy-admin-key"
 
 
