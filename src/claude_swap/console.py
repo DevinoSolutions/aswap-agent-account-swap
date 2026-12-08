@@ -1603,7 +1603,8 @@ def _restrict_to_user(path: Path) -> None:
     sid = _user_sid()
     done = subprocess.run(
         ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
-        capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if done.returncode != 0:
         raise ConsoleError(f"cannot restrict the key file (icacls exit {done.returncode})")
@@ -2055,7 +2056,8 @@ def dpapi_decrypt_key(name: str) -> str:
          "$p = [Runtime.InteropServices.Marshal]::PtrToStringBSTR("
          "[Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)); "
          "[Console]::Out.Write($p)"],
-        capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     raw = done.stdout.strip()
     if done.returncode == 0 and raw:
