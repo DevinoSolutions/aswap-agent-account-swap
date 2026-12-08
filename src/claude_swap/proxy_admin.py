@@ -18,6 +18,7 @@ from pathlib import Path
 _FP8_RE = re.compile(r"^[0-9a-f]{8}$")
 
 DEFAULT_PROXY_URL = "https://proxyai.devino.ca"
+USER_AGENT = "aswap-proxy-admin"
 ADMIN_KEY_DPAPI_NAME = "free-tools-proxy-admin-key"
 
 
@@ -39,7 +40,10 @@ def _api(method: str, url: str, admin_key: str,
     data = json.dumps(body).encode() if body else None
     req = urllib.request.Request(
         url, data=data, method=method,
-        headers={"x-api-key": admin_key, "content-type": "application/json"},
+        headers={"x-api-key": admin_key, "content-type": "application/json",
+                 # Cloudflare answers urllib's default User-Agent with 403
+                 # "error code: 1010" before the proxy sees the request.
+                 "user-agent": USER_AGENT},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:

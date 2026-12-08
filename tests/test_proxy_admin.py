@@ -58,6 +58,10 @@ class TestAddKey:
         assert body["key"] == FAKE_API_KEY
         assert body["label"] == "test-label"
         assert req.get_header("X-api-key") == FAKE_ADMIN_KEY
+        # Cloudflare answers urllib's default "Python-urllib/x.y" with
+        # 403 "error code: 1010" before the proxy sees the request.
+        ua = req.get_header("User-agent") or ""
+        assert ua and not ua.startswith("Python-urllib")
 
     def test_add_key_with_all_options(self, tmp_path, capsys):
         key_file = tmp_path / "key.txt"

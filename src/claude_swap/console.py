@@ -1603,7 +1603,8 @@ def _restrict_to_user(path: Path) -> None:
     sid = _user_sid()
     done = subprocess.run(
         ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
-        capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if done.returncode != 0:
         raise ConsoleError(f"cannot restrict the key file (icacls exit {done.returncode})")
@@ -2055,9 +2056,12 @@ def dpapi_decrypt_key(name: str) -> str:
          "$p = [Runtime.InteropServices.Marshal]::PtrToStringBSTR("
          "[Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)); "
          "[Console]::Out.Write($p)"],
-        capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     raw = done.stdout.strip()
+    if not raw.isascii():
+        raw = ""  # a mis-decoded read (U+FFFD) is never handed out as a key
     if done.returncode == 0 and raw:
         return raw
     raw = _dpapi_decrypt_raw_protecteddata(dest)
@@ -2083,6 +2087,8 @@ def _dpapi_decrypt_raw_protecteddata(dest: Path) -> str | None:
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     raw = done.stdout.strip()
+    if not raw.isascii():
+        raw = ""  # a mis-decoded read (U+FFFD) is never handed out as a key
     return raw if done.returncode == 0 and raw else None
 
 
@@ -2358,7 +2364,9 @@ def _proxy_delete_key(fp8: str) -> bool:
         return False
     url = _proxy_base() + _PROXY_PAID_KEYS + f"/{fp8}"
     req = urllib.request.Request(url, method="DELETE",
-                                 headers={"x-api-key": admin, "Accept": "application/json"})
+                                 headers={"x-api-key": admin, "Accept": "application/json",
+                                          # urllib's default UA gets Cloudflare 1010
+                                          "User-Agent": "aswap-proxy-delete"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return 200 <= resp.status < 300
