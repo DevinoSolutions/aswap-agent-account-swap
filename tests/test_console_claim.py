@@ -2090,3 +2090,66 @@ class TestClaimPushVerifiesKey:
             cs._claim_push("test@test.com", claim)
         assert deleted == [FP8]
         assert "pushed" not in claim
+
+
+class TestCreateOrg:
+    """An account whose Console onboarding was never done has no API org, so
+    claude.ai offers nothing to link its credit to (#16 melodymix_ost,
+    2026-12-08). ``create-org`` and ``claim-due`` make the Individual org."""
+
+    def _no_org_world(self, tmp_path, monkeypatch, states):
+        w = _World(tmp_path, monkeypatch, states)
+        w.orgs_made = []
+        made = {"done": False}
+
+        def console_orgs(root, email, *, auto_login, chrome=None, out=print):
+            return "console-sk", (OWN_ORGS if made["done"] else [])
+
+        def create_org(root, email, ckey, *, chrome=None, timeout_s=60.0):
+            w.orgs_made.append(email)
+            made["done"] = True
+            return {"uuid": API_ORG}
+
+        monkeypatch.setattr(cs, "_console_orgs", console_orgs)
+        monkeypatch.setattr(cs, "create_org", create_org)
+        monkeypatch.setattr(cs, "fetch_console_orgs", lambda key: OWN_ORGS if made["done"] else [])
+        return w
+
+    def test_claim_due_creates_the_missing_org_then_links_and_keys_it(self, tmp_path, monkeypatch):
+        w = self._no_org_world(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run()
+        assert w.orgs_made == ["cool@x.com"]
+        assert w.linked == [("cool@x.com", API_ORG)]
+        assert w.created == [("cool@x.com", API_ORG, "orf-cool")]
+
+    def test_a_dry_run_says_it_would_create_the_org_and_creates_nothing(self, tmp_path, monkeypatch, capsys):
+        w = self._no_org_world(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        w.run(yes=False)
+        assert (w.orgs_made, w.linked, w.created) == ([], [], [])
+        assert "would create its Individual Console org" in capsys.readouterr().out
+
+    def test_an_account_that_has_an_org_gets_none_made(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        made = []
+        monkeypatch.setattr(cs, "create_org", lambda *a, **k: made.append(1) or {})
+        w.run()
+        assert made == [] and w.linked == [("cool@x.com", API_ORG)]
+
+    def test_the_command_is_a_dry_run_without_yes(self, tmp_path, monkeypatch, capsys):
+        w = self._no_org_world(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        cs._create_org(w.sw, SimpleNamespace(account="1", yes=False, no_login=False, chrome=None))
+        assert w.orgs_made == [] and "dry run" in capsys.readouterr().out
+
+    def test_the_command_creates_it_with_yes_and_names_the_next_step(self, tmp_path, monkeypatch, capsys):
+        w = self._no_org_world(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        cs._create_org(w.sw, SimpleNamespace(account="1", yes=True, no_login=False, chrome=None))
+        out = capsys.readouterr().out
+        assert w.orgs_made == ["cool@x.com"]
+        assert "created: Own Org" in out and "link-credit 1 --org auto --yes" in out
+
+    def test_the_command_leaves_an_account_with_an_org_alone(self, tmp_path, monkeypatch, capsys):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
+        made = []
+        monkeypatch.setattr(cs, "create_org", lambda *a, **k: made.append(1) or {})
+        cs._create_org(w.sw, SimpleNamespace(account="1", yes=True, no_login=False, chrome=None))
+        assert made == [] and "already has an API org" in capsys.readouterr().out
