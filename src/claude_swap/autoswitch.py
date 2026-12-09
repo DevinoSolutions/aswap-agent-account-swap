@@ -3268,9 +3268,10 @@ class AutoSwitchEngine:
     ) -> set[str]:
         """CVP accounts (cvp.py) auto holds back this tick.
 
-        None under ``cvpPolicy normal``. Under ``lastResort`` an account whose
-        weekly quota is lost within ``cvpReleaseHours`` (weekly reset or plan
-        end) is used like any other; under ``never`` nothing is released.
+        None under ``cvpPolicy normal``. Under ``lastResort`` an account that
+        has a 5-hour window, or whose weekly quota is lost within
+        ``cvpReleaseHours`` (weekly reset or plan end), is used like any
+        other; under ``never`` nothing is released.
         """
         if settings.cvp_policy == "normal":
             return set()
@@ -3282,13 +3283,18 @@ class AutoSwitchEngine:
         except Exception:  # noqa: BLE001 - a bad file must not stop the engine
             _logger.debug("could not read CVP labels", exc_info=True)
             return set()
-        if not cvp_nums or settings.cvp_policy != "lastResort" or settings.cvp_release_hours <= 0:
+        if not cvp_nums or settings.cvp_policy != "lastResort":
             return cvp_nums
         perish = self._perish_inputs(now)
         return {
             n for n in cvp_nums
-            if not cvp_mod.released(
-                _perishable_ts(perish, n, usage.get(n), now), now, settings.cvp_release_hours
+            if cvp_mod.held(
+                settings.cvp_policy,
+                usage.get(n),
+                (perish.get(n) or {}).get("fiveHour"),
+                _perishable_ts(perish, n, usage.get(n), now),
+                now,
+                settings.cvp_release_hours,
             )
         }
 

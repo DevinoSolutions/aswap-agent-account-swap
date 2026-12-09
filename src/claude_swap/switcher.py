@@ -2858,8 +2858,9 @@ class ClaudeAccountSwitcher:
     def perish_inputs(self, now: float | None = None) -> dict[str, dict]:
         """Per slot: ``endsAt`` (when the paid period ends: confirmed end,
         recorded cancel or next renewal, whichever is first) and ``anchorNext``
-        (next remembered weekly reset), both epoch seconds or None, and
-        ``tier`` (the profile's rate-limit tier, or None).
+        (next remembered weekly reset), both epoch seconds or None,
+        ``tier`` (the profile's rate-limit tier, or None) and ``fiveHour``
+        (whether the plan had a 5-hour window at its last reading, or None).
 
         Pure file reads (billing cache + anchor memory) — safe on every
         auto-switch tick.
@@ -2867,7 +2868,7 @@ class ClaudeAccountSwitcher:
         from datetime import datetime, timezone
 
         from claude_swap.billing import confirmed_end_ts, period_end_ts
-        from claude_swap.weekly_anchor import current_anchor, next_occurrence
+        from claude_swap.weekly_anchor import current_anchor, five_hour_view, next_occurrence
 
         data = self._get_sequence_data() or {}
         accounts = data.get("accounts") or {}
@@ -2900,8 +2901,12 @@ class ClaudeAccountSwitcher:
             anchor = current_anchor(row)
             nxt = next_occurrence(anchor, now_dt).timestamp() if anchor else None
             tier = (records.get(num) or {}).get("rateLimitTier")
-            if ends is not None or nxt is not None or tier:
-                out[num] = {"endsAt": ends, "anchorNext": nxt, "tier": tier}
+            five = five_hour_view(row)
+            if ends is not None or nxt is not None or tier or five:
+                out[num] = {
+                    "endsAt": ends, "anchorNext": nxt, "tier": tier,
+                    "fiveHour": five["has"] if five else None,
+                }
         return out
 
     def usage_fetch_stamps(self) -> dict[str, float | None]:
@@ -3225,15 +3230,20 @@ class ClaudeAccountSwitcher:
         if settings.cvp_policy == "normal":
             return set()
         nums = self.cvp_accounts()
-        if not nums or settings.cvp_policy != "lastResort" or settings.cvp_release_hours <= 0:
+        if not nums or settings.cvp_policy != "lastResort":
             return nums
         now = time.time() if now is None else now
         perish = self.perish_inputs(now)
         usage = usage or {}
         return {
             n for n in nums
-            if not cvp_mod.released(
-                _perishable_ts(perish, n, usage.get(n), now), now, settings.cvp_release_hours
+            if cvp_mod.held(
+                settings.cvp_policy,
+                usage.get(n),
+                (perish.get(n) or {}).get("fiveHour"),
+                _perishable_ts(perish, n, usage.get(n), now),
+                now,
+                settings.cvp_release_hours,
             )
         }
 
