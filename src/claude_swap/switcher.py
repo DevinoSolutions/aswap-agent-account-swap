@@ -157,9 +157,10 @@ _CONFIG_REPLACE_MAX_DELAY = 0.1
 # 48344882072). A plain file beside the state database, not a state document:
 # the common case (no switch was interrupted) must cost one stat.
 SWITCH_INTENT_FILENAME = "switch_intent.json"
-# How long a leftover intent whose target credential has NOT landed is kept
-# when the live store is the macOS Keychain. The `security -i` child that
-# writes the Keychain outlives a killed aswap and can still land the target's
+# Upper bound on how long a leftover intent whose target credential has NOT
+# landed is kept when the live store is the macOS Keychain, and only while an
+# orphaned `security` process is running: the `security -i` child that writes
+# the Keychain outlives a killed aswap and can still land the target's
 # credential after recovery has looked; dropping the intent then would lose
 # the only record of the half-done switch.
 SWITCH_INTENT_KEYCHAIN_GRACE_S = 60.0
@@ -9120,6 +9121,16 @@ class ClaudeAccountSwitcher:
             "to": side(*to_side),
         })
 
+    @staticmethod
+    def _parse_config_backup(text: str) -> dict:
+        """A stored config backup as a dict; ``{}`` when absent, torn, or not
+        a JSON object (the caller then finds no ``oauthAccount`` in it)."""
+        try:
+            data = json.loads(text) if text else {}
+        except json.JSONDecodeError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
     def _clear_switch_intent(self) -> None:
         """Drop the switch intent. A failure only logs: a stale intent is
         re-examined (and dropped) by the next recovery."""
@@ -9128,30 +9139,148 @@ class ClaudeAccountSwitcher:
         except OSError as e:
             self._logger.warning(f"Could not remove the switch intent: {e!r}")
 
-    def recover_interrupted_switch(self) -> str | None:
+    def recover_interrupted_switch(self, resolve_owner: bool = True) -> str | None:
         """Finish or drop a switch a killed aswap left half-done.
 
         Cheap when there is nothing to do: a missing intent costs one stat and
         no lock. Otherwise takes the same locks as ``_perform_switch`` and
-        runs ``_recover_interrupted_switch_locked``. Never raises — recovery
-        is a repair, and its failure must not stop the command (or the
-        ``aswap auto`` loop) that triggered it; the intent then stays for
-        the next attempt. Returns the outcome (see the locked variant).
+        runs ``_recover_interrupted_switch_locked``.
+
+        Called only where no aswap lock is held (``switch_to``'s entry, every
+        ``aswap auto`` tick), so with ``resolve_owner`` a live credential that
+        matches neither side of the switch (Claude Code refreshed it after the
+        kill) gets one more chance: the locks are released, the token's owner
+        is looked up over the network with ``_prefetch_live_identity`` (the
+        switch path's existing lookup, its normal timeout), and the locked
+        recovery runs again with that answer. A lookup that fails or resolves
+        to neither account keeps the plain outcome (warn, change nothing).
+
+        Never raises — recovery is a repair, and its failure must not stop the
+        command (or the ``aswap auto`` loop) that triggered it; the intent
+        then stays for the next attempt. Returns the outcome (see the locked
+        variant).
         """
         if not self._switch_intent_path().exists():
             return None
+        outcome = self._run_locked_recovery(keep_unresolved=resolve_owner)
+        if outcome != "unresolved":
+            return outcome
+        try:
+            live_owner = self._resolve_intent_live_owner()
+        except Exception as e:
+            self._logger.debug(f"Interrupted-switch owner lookup failed: {e!r}")
+            live_owner = None
+        return self._run_locked_recovery(live_owner=live_owner)
+
+    def _run_locked_recovery(self, **kwargs) -> str | None:
         try:
             with (
                 FileLock(self.lock_file),
                 claude_credentials_lock(),
                 claude_config_lock(),
             ):
-                return self._recover_interrupted_switch_locked()
+                return self._recover_interrupted_switch_locked(**kwargs)
         except Exception as e:
             self._logger.error(f"Interrupted-switch recovery failed: {e!r}")
             return "failed"
 
-    def _recover_interrupted_switch_locked(self) -> str | None:
+    def _read_switch_intent(self) -> dict | None:
+        """The parsed switch intent; None when there is none.
+
+        Raises ``ValueError`` when the file is there but unusable (unreadable,
+        not JSON, missing the target's slot or email).
+        """
+        path = self._switch_intent_path()
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise ValueError(f"unreadable: {e!r}") from e
+        try:
+            intent = json.loads(raw)
+            to = intent["to"]
+            frm = intent.get("from")
+            parsed = {
+                "to_num": str(to["number"]),
+                "to_email": str(to["email"]),
+                "to_org": str(to.get("organizationUuid") or ""),
+                "to_fp": to.get("fingerprint"),
+                "from": frm,
+                "created": float(intent.get("createdAt") or 0.0),
+            }
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            raise ValueError(f"could not be parsed: {e!r}") from e
+        if not parsed["to_num"].isdigit() or not parsed["to_email"]:
+            raise ValueError("target slot or email missing")
+        if frm is not None and not isinstance(frm, dict):
+            raise ValueError("from is not an object")
+        return parsed
+
+    def _intent_slots(self, intent: dict, data: dict) -> tuple[str | None, str | None]:
+        """(target slot, from slot) of an intent in the current roster.
+
+        Follows the identity (email + organization), not the number, when the
+        roster moved under the intent (renumber / swap). The from slot is
+        None for an unmanaged or absent previous login.
+        """
+        accounts = data.get("accounts", {})
+
+        def locate(num: str, email: str, org: str) -> str | None:
+            acct = accounts.get(num) or {}
+            if acct.get("email") == email and (
+                acct.get("organizationUuid", "") or ""
+            ) == org:
+                return num
+            return self._find_account_slot(data, email, org) if email else None
+
+        to_slot = locate(intent["to_num"], intent["to_email"], intent["to_org"])
+        frm = intent["from"] or {}
+        from_num = str(frm.get("number") or "")
+        from_slot = (
+            locate(
+                from_num,
+                str(frm.get("email") or ""),
+                str(frm.get("organizationUuid") or ""),
+            )
+            if from_num.isdigit()
+            else None
+        )
+        return to_slot, from_slot
+
+    def _resolve_intent_live_owner(self) -> tuple[str, str] | None:
+        """Who owns the live credential, for an intent it matches neither side
+        of: ``("target" | "from", live bytes)`` or None.
+
+        Network (the profile endpoint, via ``_prefetch_live_identity``), so the
+        caller must hold no lock. Identity matching is uuid-first
+        (``_resolved_matches_slot_identity``); only a definite match counts.
+        The live bytes come back with the answer so the locked recovery can
+        refuse it when the credential moved in between.
+        """
+        intent = self._read_switch_intent()
+        if intent is None:
+            return None
+        provenance = self._prefetch_live_identity()
+        resolved = provenance.get("resolved")
+        live = provenance.get("live")
+        if not resolved or not live:
+            return None
+        data = self._get_sequence_data() or {}
+        to_slot, from_slot = self._intent_slots(intent, data)
+        for side, slot in (("target", to_slot), ("from", from_slot)):
+            if slot is not None and self._resolved_matches_slot_identity(
+                slot, resolved
+            ) is True:
+                return (side, live)
+        return None
+
+    def _recover_interrupted_switch_locked(
+        self,
+        *,
+        keep_unresolved: bool = False,
+        live_owner: tuple[str, str] | None = None,
+    ) -> str | None:
         """Repair a switch killed between its credential and config writes.
 
         Caller holds the account lock and Claude Code's credential and config
@@ -9166,61 +9295,58 @@ class ClaudeAccountSwitcher:
           re-done, so ``~/.claude.json`` and the roster name the target.
         - ``"not-landed"`` — the live credential is still the account
           switched away from (fingerprint matches the intent's ``from`` or
-          that slot's stored backup): nothing live changed, nothing to undo.
+          that slot's stored backup), or, outside the Keychain, there is no
+          live credential at all. If ``~/.claude.json`` already names the
+          target (Step 4 ran, then a rollback restored the credential but
+          not the config), the previous account's ``oauthAccount`` is put
+          back from its config backup (Step 1 wrote it) and the roster's
+          active account with it; otherwise nothing is written.
         - ``"pending"`` — no decision possible yet; the intent is KEPT and
           nothing is written. Either the live credential could not be read
-          (an empty read is how a Keychain timeout looks), or the live store
-          is the macOS Keychain, the credential has not landed, and the
-          intent is younger than ``SWITCH_INTENT_KEYCHAIN_GRACE_S``: the
-          ``security`` child that a killed aswap left running may still
-          write the target's credential, and dropping the intent first
-          would lose the record that repairs it.
-        - ``"unknown"`` — the live credential matches neither side, or
-          both, or the target account is no longer in the roster. Claude
-          Code may have rotated the live token since the kill (a refresh
-          changes the refresh token, so a mismatch does not prove the
-          target never landed), or another login replaced it. Nothing is
-          guessed: ``~/.claude.json`` is left alone, a warning is logged and
-          the intent is dropped. The next switch's outgoing-credential
-          classifier resolves the live token's owner over the network and
-          will not back it up into the wrong slot.
+          (an empty Keychain read is how a ``security`` timeout looks), or
+          the live store is the macOS Keychain, the credential has not
+          landed, the intent is younger than
+          ``SWITCH_INTENT_KEYCHAIN_GRACE_S`` and an orphaned ``security``
+          process is still running: the child a killed aswap left behind may
+          still write the target's credential, and settling first would act
+          on a state about to change.
+        - ``"unresolved"`` — only with ``keep_unresolved``: the live
+          credential matches neither side. The intent is kept and nothing is
+          written, so the caller can look up the token's owner without the
+          locks and call again with ``live_owner``.
+        - ``"unknown"`` — the live credential matches neither side (and no
+          owner was resolved), or both, or the target account is no longer
+          in the roster. Claude Code may have rotated the live token since
+          the kill (a refresh changes the refresh token, so a mismatch does
+          not prove the target never landed), or another login replaced it.
+          Nothing is guessed: ``~/.claude.json`` is left alone, a warning is
+          logged and the intent is dropped. The next switch's
+          outgoing-credential classifier resolves the live token's owner
+          over the network and will not back it up into the wrong slot.
         - ``"corrupt"`` — the intent could not be read or parsed; it is
           logged and deleted, nothing else changes.
 
-        Every outcome except ``"pending"`` deletes the intent.
+        ``live_owner`` (from ``_resolve_intent_live_owner``) settles the
+        neither-side case as the target's (roll forward) or the previous
+        account's (not landed), but only while the live credential is still
+        the exact bytes that were looked up.
+
+        Every outcome except ``"pending"`` and ``"unresolved"`` deletes the
+        intent.
         """
-        path = self._switch_intent_path()
         try:
-            raw = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
+            intent = self._read_switch_intent()
+        except ValueError as e:
+            self._logger.warning(f"Switch intent is unusable ({e}); deleted")
+            self._clear_switch_intent()
+            return "corrupt"
+        if intent is None:
             return None
-        except OSError as e:
-            self._logger.warning(
-                f"Switch intent {path} is unreadable ({e!r}); deleted"
-            )
-            self._clear_switch_intent()
-            return "corrupt"
-        try:
-            intent = json.loads(raw)
-            to = intent["to"]
-            frm = intent.get("from")
-            to_num = str(to["number"])
-            to_email = str(to["email"])
-            to_org = str(to.get("organizationUuid") or "")
-            if not to_num.isdigit() or not to_email:
-                raise ValueError("target slot or email missing")
-            if frm is not None and not isinstance(frm, dict):
-                raise ValueError("from is not an object")
-            created = float(intent.get("createdAt") or 0.0)
-        except (ValueError, TypeError, KeyError, AttributeError) as e:
-            self._logger.warning(
-                f"Switch intent {path} could not be parsed ({e!r}); deleted"
-            )
-            self._clear_switch_intent()
-            return "corrupt"
+        to_num = intent["to_num"]
+        frm = intent["from"] or {}
 
         live = self._read_credentials()
-        if not live:
+        if live is None or (live == "" and self._use_keychain()):
             self._logger.info(
                 "Interrupted switch to account %s: live credential unreadable "
                 "or empty; recovery deferred", to_num,
@@ -9229,93 +9355,65 @@ class ClaudeAccountSwitcher:
         live_fp = oauth.credential_fingerprint(live)
 
         data = self._get_sequence_data() or {}
-        accounts = data.get("accounts", {})
-        slot = to_num
-        acct = accounts.get(slot) or {}
-        if acct.get("email") != to_email or (
-            acct.get("organizationUuid", "") or ""
-        ) != to_org:
-            # The roster moved under the intent (renumber / swap): follow
-            # the identity, not the number.
-            slot = self._find_account_slot(data, to_email, to_org)
+        slot, from_slot = self._intent_slots(intent, data)
 
-        target_fps = {to.get("fingerprint")}
+        target_fps = {intent["to_fp"]}
         if slot is not None:
             target_fps.add(oauth.credential_fingerprint(
-                self._read_account_credentials(slot, to_email)
+                self._read_account_credentials(slot, intent["to_email"])
             ))
-        from_fps: set = set()
-        if frm:
-            from_fps.add(frm.get("fingerprint"))
-            from_num = str(frm.get("number") or "")
-            from_email = str(frm.get("email") or "")
-            if from_num.isdigit() and from_email and from_num in accounts:
-                from_fps.add(oauth.credential_fingerprint(
-                    self._read_account_credentials(from_num, from_email)
-                ))
+        from_fps = {frm.get("fingerprint")}
+        if from_slot is not None:
+            from_fps.add(oauth.credential_fingerprint(
+                self._read_account_credentials(
+                    from_slot, str(frm.get("email") or "")
+                )
+            ))
         target_fps.discard(None)
         from_fps.discard(None)
 
-        same_slot = bool(frm) and str(frm.get("number")) == to_num
-        landed = live_fp in target_fps and (
-            live_fp not in from_fps or same_slot
-        )
-        not_landed = live_fp in from_fps and live_fp not in target_fps
+        same_slot = from_slot is not None and from_slot == slot
+        in_target = live_fp is not None and live_fp in target_fps
+        in_from = live_fp is not None and live_fp in from_fps
+        landed = in_target and (not in_from or same_slot)
+        # No live credential at all (file store: absent) means the target
+        # never landed either.
+        not_landed = (in_from and not in_target) or live_fp is None
+        neither = live_fp is not None and not in_target and not in_from
+        if neither and slot is not None and live_owner is not None:
+            owner, looked_up = live_owner
+            if looked_up == live:
+                landed = owner == "target"
+                not_landed = owner == "from"
+                neither = False
+                self._logger.info(
+                    "Interrupted switch to account %s: the live credential "
+                    "was rotated since; its owner resolved to the %s account",
+                    to_num, owner,
+                )
 
         if landed and slot is not None:
-            target_config = self._read_account_config(slot, to_email)
-            oauth_section = None
-            target_config_data: dict = {}
-            if target_config:
-                try:
-                    target_config_data = json.loads(target_config)
-                    oauth_section = target_config_data.get("oauthAccount")
-                except (json.JSONDecodeError, AttributeError):
-                    oauth_section = None
-            if not oauth_section:
-                self._logger.warning(
-                    "Interrupted switch to account %s: the live credential is "
-                    "the target's but its stored config has no oauthAccount; "
-                    "~/.claude.json left unchanged", slot,
-                )
-                self._clear_switch_intent()
-                return "unknown"
-            config_path = self._get_claude_config_path()
-            current = self._read_json(config_path)
-            if current is not None:
-                current["oauthAccount"] = oauth_section
-                self._write_json(config_path, current)
-            else:
-                if config_path.exists():
-                    self._salvage_unreadable(config_path, False, [])
-                self._write_json(config_path, target_config_data)
-            data["activeAccountNumber"] = int(slot)
-            data["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, data)
-            self._clear_switch_intent()
-            self._logger.info(
-                "Recovered an interrupted switch: the live credential was "
-                "already account %s's, so ~/.claude.json and the roster now "
-                "name it (rolled forward)", slot,
+            return self._roll_forward_interrupted_switch(
+                slot, intent["to_email"], data
             )
-            return "rolled-forward"
 
         if not_landed:
-            age = time.time() - created
-            if self._use_keychain() and 0 <= age < SWITCH_INTENT_KEYCHAIN_GRACE_S:
+            age = time.time() - intent["created"]
+            if (
+                self._use_keychain()
+                and 0 <= age < SWITCH_INTENT_KEYCHAIN_GRACE_S
+                and self._keychain_write_may_be_in_flight()
+            ):
                 self._logger.info(
                     "Interrupted switch to account %s has not landed yet "
-                    "(%.0fs old; the Keychain write may still be finishing); "
+                    "(%.0fs old; a Keychain write may still be finishing); "
                     "recovery deferred", to_num, age,
                 )
                 return "pending"
-            self._clear_switch_intent()
-            self._logger.info(
-                "Dropped an interrupted switch to account %s: the live "
-                "credential is still the previous account's, nothing to undo",
-                to_num,
-            )
-            return "not-landed"
+            return self._settle_not_landed_switch(intent, slot, from_slot, data)
+
+        if neither and slot is not None and keep_unresolved:
+            return "unresolved"
 
         self._clear_switch_intent()
         self._logger.warning(
@@ -9323,11 +9421,113 @@ class ClaudeAccountSwitcher:
             "live credential matches %s (rotated since, or replaced by another "
             "login), so ~/.claude.json was left as it is",
             to_num,
-            "both sides" if live_fp in target_fps and live_fp in from_fps
+            "both sides" if in_target and in_from
             else ("no slot (target left the roster)" if slot is None
                   else "neither side"),
         )
         return "unknown"
+
+    def _keychain_write_may_be_in_flight(self) -> bool:
+        """Whether an orphaned ``security`` process (the Keychain writer of a
+        killed aswap) is still running. Unknown counts as yes."""
+        return macos_keychain.orphaned_security_running()
+
+    def _roll_forward_interrupted_switch(
+        self, slot: str, email: str, data: dict
+    ) -> str:
+        """Re-do Steps 4-5 for a switch whose credential already landed."""
+        # The same block Step 4 splices in: the identity section of the
+        # target's stored config backup (email, account and organization
+        # ids), never anything read from a credential.
+        target_config_data = self._parse_config_backup(
+            self._read_account_config(slot, email)
+        )
+        oauth_section = target_config_data.get("oauthAccount")
+        if not oauth_section:
+            self._logger.warning(
+                "Interrupted switch to account %s: the live credential is "
+                "the target's but its stored config has no oauthAccount; "
+                "~/.claude.json left unchanged", slot,
+            )
+            self._clear_switch_intent()
+            return "unknown"
+        config_path = self._get_claude_config_path()
+        current = self._read_json(config_path)
+        if current is not None:
+            current["oauthAccount"] = oauth_section
+            self._write_json(config_path, current)
+        else:
+            if config_path.exists():
+                self._salvage_unreadable(config_path, False, [])
+            self._write_json(config_path, target_config_data)
+        data["activeAccountNumber"] = int(slot)
+        data["lastUpdated"] = get_timestamp()
+        self._write_json(self.sequence_file, data)
+        self._clear_switch_intent()
+        self._logger.info(
+            "Recovered an interrupted switch: the live credential was "
+            "already account %s's, so ~/.claude.json and the roster now "
+            "name it (rolled forward)", slot,
+        )
+        return "rolled-forward"
+
+    def _settle_not_landed_switch(
+        self,
+        intent: dict,
+        slot: str | None,
+        from_slot: str | None,
+        data: dict,
+    ) -> str:
+        """Drop an intent whose target credential never landed (or was rolled
+        back), first putting ``~/.claude.json`` back on the previous account
+        if Step 4 had already moved it to the target."""
+        to_num = intent["to_num"]
+        identity = self._get_current_account()
+        names_target = identity is not None and identity == (
+            intent["to_email"], intent["to_org"],
+        )
+        if names_target and from_slot is not None and from_slot != slot:
+            frm = intent["from"] or {}
+            from_email = str(frm.get("email") or "")
+            # The previous account's identity block, from the config backup
+            # Step 1 wrote before anything live changed.
+            from_config_data = self._parse_config_backup(
+                self._read_account_config(from_slot, from_email)
+            )
+            oauth_section = from_config_data.get("oauthAccount")
+            if not oauth_section:
+                self._clear_switch_intent()
+                self._logger.warning(
+                    "Dropped an interrupted switch to account %s: the live "
+                    "credential is the previous account's but ~/.claude.json "
+                    "names the target, and account %s's stored config has no "
+                    "oauthAccount to restore; ~/.claude.json left unchanged",
+                    to_num, from_slot,
+                )
+                return "unknown"
+            config_path = self._get_claude_config_path()
+            current = self._read_json(config_path)
+            if current is not None:
+                current["oauthAccount"] = oauth_section
+                self._write_json(config_path, current)
+            if data.get("activeAccountNumber") == (int(slot) if slot else None):
+                data["activeAccountNumber"] = int(from_slot)
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
+            self._clear_switch_intent()
+            self._logger.info(
+                "Recovered an interrupted switch to account %s: the live "
+                "credential is still account %s's, so ~/.claude.json was put "
+                "back on it", to_num, from_slot,
+            )
+            return "not-landed"
+        self._clear_switch_intent()
+        self._logger.info(
+            "Dropped an interrupted switch to account %s: the live "
+            "credential is still the previous account's, nothing to undo",
+            to_num,
+        )
+        return "not-landed"
 
     def _perform_switch(
         self,
@@ -9844,6 +10044,10 @@ class ClaudeAccountSwitcher:
                 activation_creds = self._prepare_credentials_for_activation(
                     target_creds, original_creds
                 )
+                # This replaces a still-"pending" Keychain intent from a
+                # killed switch. That is acceptable: the orphaned `security`
+                # child already has its whole command on stdin and finishes
+                # within milliseconds, long before this switch gets here.
                 self._write_switch_intent(
                     (current_account, current_email, current_identity[1],
                      original_creds),

@@ -1806,6 +1806,14 @@ class AutoSwitchEngine:
         if not self.dry_run and mono - self._maintained_at >= MAINTAIN_INTERVAL_S:
             self._maintained_at = mono
             snapshots.maintain(self.switcher.backup_dir, _logger)
+        if not self.dry_run:
+            # A switch killed between its credential and config writes (a
+            # previous engine, a CLI switch, or a Keychain write landing after
+            # its parent died) leaves the live credential and ~/.claude.json
+            # naming different accounts. Repaired before this tick reads
+            # either — the first tick doubles as the startup check. One stat
+            # when there is nothing to repair; never raises.
+            self.switcher.recover_interrupted_switch()
         try:
             outcome = self._tick_inner()
         except ClaudeSwitchError as e:
@@ -4589,11 +4597,6 @@ class AutoSwitchEngine:
         """Tick forever (until :meth:`stop`); a failing tick never kills it."""
         beat = not self.dry_run
         backup_dir = self.switcher.backup_dir
-        if not self.dry_run:
-            # A previous engine killed mid-switch can leave the live
-            # credential and ~/.claude.json naming different accounts; repair
-            # that before the first tick reads either. Never raises.
-            self.switcher.recover_interrupted_switch()
         if beat:
             now = time.time()
             write_heartbeat(backup_dir, now, now + HEARTBEAT_START_S)

@@ -202,6 +202,30 @@ def set_password(service: str, account: str, password: str) -> None:
         )
 
 
+def orphaned_security_running() -> bool:
+    """Whether an orphaned ``security`` process is running.
+
+    Used by interrupted-switch recovery: ``set_password``'s ``security -i``
+    child outlives a killed aswap and may still be writing the live item.
+    Its parent died, so launchd (PID 1) adopted it — which is what tells it
+    apart from the ``security`` calls of live processes (other aswap
+    commands, Claude Code's own Keychain reads). Anything that prevents an
+    answer counts as "running": the caller then only waits, it never writes
+    on this answer.
+    """
+    try:
+        result = subprocess.run(
+            ["pgrep", "-P", "1", "-x", "security"],
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return True
+    # pgrep: 0 = matched, 1 = none matched, anything else = error.
+    return result.returncode != 1
+
+
 def delete_password(service: str, account: str) -> None:
     """Delete a generic-password item. rc 44 (already absent) counts as success.
 
