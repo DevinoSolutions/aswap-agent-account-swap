@@ -4589,6 +4589,11 @@ class AutoSwitchEngine:
         """Tick forever (until :meth:`stop`); a failing tick never kills it."""
         beat = not self.dry_run
         backup_dir = self.switcher.backup_dir
+        if not self.dry_run:
+            # A previous engine killed mid-switch can leave the live
+            # credential and ~/.claude.json naming different accounts; repair
+            # that before the first tick reads either. Never raises.
+            self.switcher.recover_interrupted_switch()
         if beat:
             now = time.time()
             write_heartbeat(backup_dir, now, now + HEARTBEAT_START_S)

@@ -150,6 +150,20 @@ KEYRING_SERVICE = "claude-code"
 _CONFIG_REPLACE_ATTEMPTS = 60
 _CONFIG_REPLACE_MAX_DELAY = 0.1
 
+# Write-ahead record of a switch in flight. A switch writes the live
+# credential and ~/.claude.json's oauthAccount separately; a kill between the
+# two left them naming different accounts, and the in-memory rollback died
+# with the process (macOS CI runs 47945551167, 48016973396, 48019493930,
+# 48344882072). A plain file beside the state database, not a state document:
+# the common case (no switch was interrupted) must cost one stat.
+SWITCH_INTENT_FILENAME = "switch_intent.json"
+# How long a leftover intent whose target credential has NOT landed is kept
+# when the live store is the macOS Keychain. The `security -i` child that
+# writes the Keychain outlives a killed aswap and can still land the target's
+# credential after recovery has looked; dropping the intent then would lose
+# the only record of the half-done switch.
+SWITCH_INTENT_KEYCHAIN_GRACE_S = 60.0
+
 # Setup-tokens are inference-only server-side; wider scopes trigger 403s
 # on profile endpoints. Matches Claude Code's CLAUDE_CODE_OAUTH_TOKEN path.
 SETUP_TOKEN_SCOPES = ("user:inference",)
@@ -8582,6 +8596,11 @@ class ClaudeAccountSwitcher:
         if not statedb.exists(self.sequence_file):
             raise ConfigError("No accounts are managed yet")
 
+        # Before anything reads the current account: a switch killed between
+        # its credential and config writes would otherwise make the no-op
+        # check below compare against the wrong account.
+        self.recover_interrupted_switch()
+
         # Ensure org fields are migrated before resolving accounts
         self._get_sequence_data_migrated()
 
@@ -9064,6 +9083,252 @@ class ClaudeAccountSwitcher:
             "or run from a normal shell."
         )
 
+    # -- interrupted-switch recovery ---------------------------------------
+
+    def _switch_intent_path(self) -> Path:
+        return self.backup_dir / SWITCH_INTENT_FILENAME
+
+    def _write_switch_intent(
+        self,
+        from_side: tuple[str | None, str, str, str | None] | None,
+        to_side: tuple[str, str, str, str],
+    ) -> None:
+        """Record the switch about to write the live credential.
+
+        Each side is ``(slot, email, organizationUuid, credential)``. Only a
+        fingerprint of each credential is stored (``oauth.credential_
+        fingerprint``: a hash of the refresh token), never the token. Written
+        atomically and fsynced BEFORE the live credential write, so a kill at
+        any later point leaves a record ``_recover_interrupted_switch_locked``
+        can finish from. Raises on failure: the switch aborts while nothing
+        live has changed yet.
+        """
+        from claude_swap.settings import atomic_write_json
+
+        def side(slot, email, org, creds):
+            return {
+                "number": slot,
+                "email": email or "",
+                "organizationUuid": org or "",
+                "fingerprint": oauth.credential_fingerprint(creds or ""),
+            }
+
+        atomic_write_json(self._switch_intent_path(), {
+            "version": 1,
+            "createdAt": time.time(),
+            "from": side(*from_side) if from_side is not None else None,
+            "to": side(*to_side),
+        })
+
+    def _clear_switch_intent(self) -> None:
+        """Drop the switch intent. A failure only logs: a stale intent is
+        re-examined (and dropped) by the next recovery."""
+        try:
+            self._switch_intent_path().unlink(missing_ok=True)
+        except OSError as e:
+            self._logger.warning(f"Could not remove the switch intent: {e!r}")
+
+    def recover_interrupted_switch(self) -> str | None:
+        """Finish or drop a switch a killed aswap left half-done.
+
+        Cheap when there is nothing to do: a missing intent costs one stat and
+        no lock. Otherwise takes the same locks as ``_perform_switch`` and
+        runs ``_recover_interrupted_switch_locked``. Never raises — recovery
+        is a repair, and its failure must not stop the command (or the
+        ``aswap auto`` loop) that triggered it; the intent then stays for
+        the next attempt. Returns the outcome (see the locked variant).
+        """
+        if not self._switch_intent_path().exists():
+            return None
+        try:
+            with (
+                FileLock(self.lock_file),
+                claude_credentials_lock(),
+                claude_config_lock(),
+            ):
+                return self._recover_interrupted_switch_locked()
+        except Exception as e:
+            self._logger.error(f"Interrupted-switch recovery failed: {e!r}")
+            return "failed"
+
+    def _recover_interrupted_switch_locked(self) -> str | None:
+        """Repair a switch killed between its credential and config writes.
+
+        Caller holds the account lock and Claude Code's credential and config
+        locks. The live credential is read here, under those locks — never
+        earlier — and this method never writes a credential: only
+        ``~/.claude.json``'s ``oauthAccount`` and the active account in the
+        roster. Returns None when there was no intent, otherwise one of:
+
+        - ``"rolled-forward"`` — the live credential is the switch target's
+          (its refresh-token fingerprint matches the one recorded in the
+          intent, or the target slot's stored backup): Steps 4-5 are
+          re-done, so ``~/.claude.json`` and the roster name the target.
+        - ``"not-landed"`` — the live credential is still the account
+          switched away from (fingerprint matches the intent's ``from`` or
+          that slot's stored backup): nothing live changed, nothing to undo.
+        - ``"pending"`` — no decision possible yet; the intent is KEPT and
+          nothing is written. Either the live credential could not be read
+          (an empty read is how a Keychain timeout looks), or the live store
+          is the macOS Keychain, the credential has not landed, and the
+          intent is younger than ``SWITCH_INTENT_KEYCHAIN_GRACE_S``: the
+          ``security`` child that a killed aswap left running may still
+          write the target's credential, and dropping the intent first
+          would lose the record that repairs it.
+        - ``"unknown"`` — the live credential matches neither side, or
+          both, or the target account is no longer in the roster. Claude
+          Code may have rotated the live token since the kill (a refresh
+          changes the refresh token, so a mismatch does not prove the
+          target never landed), or another login replaced it. Nothing is
+          guessed: ``~/.claude.json`` is left alone, a warning is logged and
+          the intent is dropped. The next switch's outgoing-credential
+          classifier resolves the live token's owner over the network and
+          will not back it up into the wrong slot.
+        - ``"corrupt"`` — the intent could not be read or parsed; it is
+          logged and deleted, nothing else changes.
+
+        Every outcome except ``"pending"`` deletes the intent.
+        """
+        path = self._switch_intent_path()
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            self._logger.warning(
+                f"Switch intent {path} is unreadable ({e!r}); deleted"
+            )
+            self._clear_switch_intent()
+            return "corrupt"
+        try:
+            intent = json.loads(raw)
+            to = intent["to"]
+            frm = intent.get("from")
+            to_num = str(to["number"])
+            to_email = str(to["email"])
+            to_org = str(to.get("organizationUuid") or "")
+            if not to_num.isdigit() or not to_email:
+                raise ValueError("target slot or email missing")
+            if frm is not None and not isinstance(frm, dict):
+                raise ValueError("from is not an object")
+            created = float(intent.get("createdAt") or 0.0)
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            self._logger.warning(
+                f"Switch intent {path} could not be parsed ({e!r}); deleted"
+            )
+            self._clear_switch_intent()
+            return "corrupt"
+
+        live = self._read_credentials()
+        if not live:
+            self._logger.info(
+                "Interrupted switch to account %s: live credential unreadable "
+                "or empty; recovery deferred", to_num,
+            )
+            return "pending"
+        live_fp = oauth.credential_fingerprint(live)
+
+        data = self._get_sequence_data() or {}
+        accounts = data.get("accounts", {})
+        slot = to_num
+        acct = accounts.get(slot) or {}
+        if acct.get("email") != to_email or (
+            acct.get("organizationUuid", "") or ""
+        ) != to_org:
+            # The roster moved under the intent (renumber / swap): follow
+            # the identity, not the number.
+            slot = self._find_account_slot(data, to_email, to_org)
+
+        target_fps = {to.get("fingerprint")}
+        if slot is not None:
+            target_fps.add(oauth.credential_fingerprint(
+                self._read_account_credentials(slot, to_email)
+            ))
+        from_fps: set = set()
+        if frm:
+            from_fps.add(frm.get("fingerprint"))
+            from_num = str(frm.get("number") or "")
+            from_email = str(frm.get("email") or "")
+            if from_num.isdigit() and from_email and from_num in accounts:
+                from_fps.add(oauth.credential_fingerprint(
+                    self._read_account_credentials(from_num, from_email)
+                ))
+        target_fps.discard(None)
+        from_fps.discard(None)
+
+        same_slot = bool(frm) and str(frm.get("number")) == to_num
+        landed = live_fp in target_fps and (
+            live_fp not in from_fps or same_slot
+        )
+        not_landed = live_fp in from_fps and live_fp not in target_fps
+
+        if landed and slot is not None:
+            target_config = self._read_account_config(slot, to_email)
+            oauth_section = None
+            target_config_data: dict = {}
+            if target_config:
+                try:
+                    target_config_data = json.loads(target_config)
+                    oauth_section = target_config_data.get("oauthAccount")
+                except (json.JSONDecodeError, AttributeError):
+                    oauth_section = None
+            if not oauth_section:
+                self._logger.warning(
+                    "Interrupted switch to account %s: the live credential is "
+                    "the target's but its stored config has no oauthAccount; "
+                    "~/.claude.json left unchanged", slot,
+                )
+                self._clear_switch_intent()
+                return "unknown"
+            config_path = self._get_claude_config_path()
+            current = self._read_json(config_path)
+            if current is not None:
+                current["oauthAccount"] = oauth_section
+                self._write_json(config_path, current)
+            else:
+                if config_path.exists():
+                    self._salvage_unreadable(config_path, False, [])
+                self._write_json(config_path, target_config_data)
+            data["activeAccountNumber"] = int(slot)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
+            self._clear_switch_intent()
+            self._logger.info(
+                "Recovered an interrupted switch: the live credential was "
+                "already account %s's, so ~/.claude.json and the roster now "
+                "name it (rolled forward)", slot,
+            )
+            return "rolled-forward"
+
+        if not_landed:
+            age = time.time() - created
+            if self._use_keychain() and 0 <= age < SWITCH_INTENT_KEYCHAIN_GRACE_S:
+                self._logger.info(
+                    "Interrupted switch to account %s has not landed yet "
+                    "(%.0fs old; the Keychain write may still be finishing); "
+                    "recovery deferred", to_num, age,
+                )
+                return "pending"
+            self._clear_switch_intent()
+            self._logger.info(
+                "Dropped an interrupted switch to account %s: the live "
+                "credential is still the previous account's, nothing to undo",
+                to_num,
+            )
+            return "not-landed"
+
+        self._clear_switch_intent()
+        self._logger.warning(
+            "Dropped an interrupted switch to account %s without changes: the "
+            "live credential matches %s (rotated since, or replaced by another "
+            "login), so ~/.claude.json was left as it is",
+            to_num,
+            "both sides" if live_fp in target_fps and live_fp in from_fps
+            else ("no slot (target left the roster)" if slot is None
+                  else "neither side"),
+        )
+        return "unknown"
+
     def _perform_switch(
         self,
         target_account: str,
@@ -9143,6 +9408,16 @@ class ClaudeAccountSwitcher:
         # interleaving with Claude Code's own config writes. Everything under
         # here is local I/O — no network while locks are held.
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
+            # A switch an earlier aswap was killed in the middle of is
+            # finished (or dropped) first, so everything below reads a live
+            # credential and ~/.claude.json that agree. Never fails the
+            # switch: on error the pre-fix behaviour simply continues.
+            try:
+                self._recover_interrupted_switch_locked()
+            except Exception as e:
+                self._logger.error(
+                    f"Interrupted-switch recovery failed: {e!r}"
+                )
             data = self._get_sequence_data()
             self._check_expected(data, target_account, expect)
             if target_account not in data.get("accounts", {}):
@@ -9152,6 +9427,9 @@ class ClaudeAccountSwitcher:
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
             target_email = data["accounts"][target_account]["email"]
+            target_org = (
+                data["accounts"][target_account].get("organizationUuid", "") or ""
+            )
             to_ref = account_ref(int(target_account), target_email)
             current_identity = self._get_current_account()
             if current_identity is not None:
@@ -9261,12 +9539,20 @@ class ClaudeAccountSwitcher:
 
                 creds_written = False
                 config_written = False
+                activation_creds = self._prepare_credentials_for_activation(
+                    target_creds, rollback_creds
+                )
+                self._write_switch_intent(
+                    (
+                        current_account,
+                        current_identity[0] if current_identity else "",
+                        current_identity[1] if current_identity else "",
+                        rollback_creds,
+                    ) if current_identity is not None or rollback_creds else None,
+                    (target_account, target_email, target_org, activation_creds),
+                )
                 try:
-                    self._write_credentials(
-                        self._prepare_credentials_for_activation(
-                            target_creds, rollback_creds
-                        )
-                    )
+                    self._write_credentials(activation_creds)
                     creds_written = True
 
                     # Mirror the normal switch path: preserve existing local
@@ -9314,6 +9600,12 @@ class ClaudeAccountSwitcher:
                     data["lastUpdated"] = get_timestamp()
                     self._write_json(self.sequence_file, data)
                 except Exception:
+                    # The intent is dropped only once the live store is
+                    # provably back where it was; any other outcome (a
+                    # credential write that failed partway, a rollback that
+                    # failed) leaves it for recovery to decide from what is
+                    # actually live.
+                    config_restored = not config_written
                     if config_written and rollback_config_text is not None:
                         try:
                             config_path.write_text(
@@ -9321,6 +9613,7 @@ class ClaudeAccountSwitcher:
                             )
                             if sys.platform != "win32":
                                 os.chmod(config_path, 0o600)
+                            config_restored = True
                         except Exception as e:
                             self._logger.error(
                                 f"Failed to rollback config: {e}"
@@ -9328,11 +9621,14 @@ class ClaudeAccountSwitcher:
                     if creds_written and rollback_creds is not None:
                         try:
                             self._write_credentials(rollback_creds)
+                            if config_restored:
+                                self._clear_switch_intent()
                         except Exception as e:
                             self._logger.error(
                                 f"Failed to rollback credentials: {e}"
                             )
                     raise
+                self._clear_switch_intent()
 
                 if force_activate and current_identity is not None:
                     self._logger.info(
@@ -9540,12 +9836,20 @@ class ClaudeAccountSwitcher:
                         f"Re-add with: aswap --add-account --slot {target_account}"
                     )
 
-                # Step 3: Activate target account - credentials
-                self._write_credentials(
-                    self._prepare_credentials_for_activation(
-                        target_creds, original_creds
-                    )
+                # Step 3: Activate target account - credentials. The intent
+                # goes down first: from here until Step 5 the live credential
+                # and ~/.claude.json can name different accounts, and a kill
+                # in that window (or a macOS `security` child finishing after
+                # its parent died) is repaired by the next start's recovery.
+                activation_creds = self._prepare_credentials_for_activation(
+                    target_creds, original_creds
                 )
+                self._write_switch_intent(
+                    (current_account, current_email, current_identity[1],
+                     original_creds),
+                    (target_account, target_email, target_org, activation_creds),
+                )
+                self._write_credentials(activation_creds)
                 transaction.record_step("credentials_written")
                 self._logger.info("Wrote target credentials")
 
@@ -9582,6 +9886,7 @@ class ClaudeAccountSwitcher:
                 data["lastUpdated"] = get_timestamp()
                 self._write_json(self.sequence_file, data)
                 transaction.record_step("sequence_updated")
+                self._clear_switch_intent()
 
                 self._logger.info(
                     f"🔀 Switched from account {current_account} to {target_account}"
@@ -9589,9 +9894,13 @@ class ClaudeAccountSwitcher:
 
             except Exception as e:
                 self._logger.error(f"Switch failed: {e}, attempting rollback")
+                # A failed rollback, or a Step 3 write that raised partway
+                # (a Keychain timeout can land the item anyway), keeps the
+                # intent: recovery then decides from what is actually live.
                 if transaction.completed_steps:
                     success = transaction.rollback(self)
                     if success:
+                        self._clear_switch_intent()
                         self._logger.info("Rollback successful")
                         raise SwitchError(
                             f"Switch failed and was rolled back: {e}"

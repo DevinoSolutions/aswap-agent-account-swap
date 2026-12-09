@@ -137,6 +137,13 @@ def test_kill_dash_nine_mid_run_then_restart(box):
     for round_ in range(3):
         auto = box.start_auto(name=f"auto-kill{round_}")
         auto.wait_for(lambda ev: any(e["event"] == "poll" for e in ev), 60, "the first poll")
+        if round_:
+            # The previous round's kill can land between a switch's credential
+            # and config writes (on macOS the Keychain write is a `security`
+            # child that finishes after its parent dies). Right after the kill
+            # the two may disagree; the restarted engine's startup recovery
+            # must have repaired that before its first poll.
+            _live_token_is_current(box)
         # Make the active account hot so the engine is busy switching (writes
         # in flight) when it is killed.
         active_email = box.live_email()
@@ -147,13 +154,15 @@ def test_kill_dash_nine_mid_run_then_restart(box):
         time.sleep(random.uniform(0.5, 3.0))
         auto.kill()
         _db_check(box)
-        _live_token_is_current(box)
+        # Both cold, so the restarted engine's first poll does not start a
+        # switch of its own while the live login is being checked.
+        box.fake.set(alice["email"], five_hour=10)
+        box.fake.set(bob["email"], five_hour=10)
 
     # A fresh engine picks up where the killed one left off and still works.
-    box.fake.set(alice["email"], five_hour=10)
-    box.fake.set(bob["email"], five_hour=10)
     auto = box.start_auto(name="auto-final")
     auto.wait_for(lambda ev: any(e["event"] == "poll" for e in ev), 60, "the first poll")
+    _live_token_is_current(box)
     current = box.live_email()
     other = bob if current == alice["email"] else alice
     other_num = "1" if other is alice else "2"
