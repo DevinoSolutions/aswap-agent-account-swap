@@ -635,6 +635,7 @@ Examples:
         settings = load_settings(root)
         rows = switcher.cvp_rows()
         reserved = switcher.cvp_reserved_slots()
+        perish = switcher.perish_inputs()
         print(bolded("CVP accounts:") + " " + dimmed(
             f"(autoswitch.cvpPolicy {settings.cvp_policy}, "
             f"cvpReleaseHours {settings.cvp_release_hours:g})"
@@ -646,7 +647,11 @@ Examples:
                 if str(num) in reserved:
                     state += muted(" (in reserve)")
                 elif settings.cvp_policy != "normal":
-                    state += muted(" (released: quota about to be lost)")
+                    five = (perish.get(str(num)) or {}).get("fiveHour")
+                    state += muted(
+                        " (not held: has a 5h limit)" if five
+                        else " (released: quota about to be lost)"
+                    )
             else:
                 state = muted("not CVP")
             notes = []

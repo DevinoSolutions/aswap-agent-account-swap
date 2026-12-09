@@ -30,6 +30,15 @@ def _harness(temp_home: Path, *, cvp_email: str | None = "c@example.com", **sett
     return h
 
 
+def _no5h(pct7: float, reset7: str | None = None) -> dict:
+    """A weekly-limit-only reading (no 5-hour window): the kind of CVP
+    account ``lastResort`` holds back."""
+    seven: dict = {"pct": pct7}
+    if reset7:
+        seven["resets_at"] = reset7
+    return {"seven_day": seven, "no_five_hour": True}
+
+
 def _current(h: EngineHarness) -> str | None:
     return h.switcher.current_account_number()
 
@@ -105,7 +114,7 @@ class TestLastResort:
         usage = {
             "1": _usage7(100, 50, _R_LATER),
             "2": _usage7(60, 60, _R_LATER),
-            "3": _usage7(0, 0, _R_LATER),  # most headroom, but CVP
+            "3": _no5h(0, _R_LATER),  # most headroom, but CVP
         }
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert _current(h) == "2"
@@ -115,7 +124,7 @@ class TestLastResort:
         usage = {
             "1": _usage7(100, 50, _R_LATER),
             "2": _usage7(100, 100, _R_LATER),
-            "3": _usage7(10, 10, _R_LATER),
+            "3": _no5h(10, _R_LATER),
         }
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert _current(h) == "3"
@@ -125,7 +134,7 @@ class TestLastResort:
         usage = {
             "1": _usage7(95, 50, _R_LATER),
             "2": _usage7(100, 100, _R_LATER),
-            "3": _usage7(10, 10, _R_LATER),
+            "3": _no5h(10, _R_LATER),
         }
         assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
         assert _current(h) == "1"
@@ -136,7 +145,7 @@ class TestLastResort:
         usage = {
             "1": _usage7(20, 20, _R_LATEST),
             "2": _usage7(20, 20, _R_LATER),
-            "3": _usage7(10, 10, _R_SOON),  # soonest reset, but CVP
+            "3": _no5h(10, _R_SOON),  # soonest reset, but CVP
         }
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert _current(h) == "2"
@@ -147,7 +156,7 @@ class TestLastResort:
         usage = {
             "1": _usage7(100, 100, _R_LATER),
             "2": _usage7(20, 20, _R_LATER),
-            "3": _usage7(30, 30, _R_LATER),
+            "3": _no5h(30, _R_LATER),
         }
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert _current(h) == "2"
@@ -159,7 +168,7 @@ class TestLastResort:
         usage = {
             "1": _usage7(100, 100, _R_LATER),
             "2": _usage7(100, 100, _R_LATER),
-            "3": _usage7(30, 30, _R_LATER),
+            "3": _no5h(30, _R_LATER),
         }
         assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
         assert _current(h) == "3"
@@ -169,7 +178,7 @@ class TestLastResort:
         usage = {
             "1": _usage7(20, 20, _R_SOON),
             "2": _usage7(10, 10, _R_LATER),
-            "3": _usage7(10, 10, _R_LATEST),
+            "3": _no5h(10, _R_LATEST),
         }
         assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
         assert _current(h) == "1"
@@ -180,7 +189,7 @@ class TestRelease:
         return {
             "1": _usage7(100, 50, _R_LATER),
             "2": _usage7(60, 60, _R_LATER),
-            "3": _usage7(10, 10, reset3),
+            "3": _no5h(10, reset3),
         }
 
     def test_quota_about_to_be_lost_is_used_normally(self, temp_home):
@@ -202,13 +211,81 @@ class TestRelease:
         assert _current(h) == "2"
 
 
+class TestFiveHourWindow:
+    """Owner rule 2026-12-09: a CVP account that has a 5-hour window is not
+    held back. It blocks for hours at a time, so waiting for the last hours
+    of its week would leave most of that week unused."""
+
+    def test_used_like_any_other_account(self, temp_home):
+        h = _harness(temp_home)
+        usage = {
+            "1": _usage7(100, 50, _R_LATER),
+            "2": _usage7(60, 60, _R_LATER),
+            "3": _usage7(0, 0, _R_LATER),  # CVP, most headroom, has a 5h window
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert _current(h) == "3"
+
+    def test_consume_first_drains_it_in_its_turn(self, temp_home):
+        h = _harness(temp_home, strategy="consume-first")
+        usage = {
+            "1": _usage7(20, 20, _R_LATEST),
+            "2": _usage7(20, 20, _R_LATER),
+            "3": _usage7(10, 10, _R_SOON),  # CVP, soonest reset
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert _current(h) == "3"
+
+    def test_not_left_just_because_another_has_room(self, temp_home):
+        h = _harness(temp_home, manual_hold=False)
+        h.make_live("c@example.com", 3)
+        usage = {
+            "1": _usage7(100, 100, _R_LATER),
+            "2": _usage7(20, 20, _R_LATER),
+            "3": _usage7(30, 30, _R_LATER),
+        }
+        h.tick_with_usage(usage)
+        assert "cvp-exit" not in [e.trigger for e in _switches(h)]
+
+    def test_release_off_still_uses_it(self, temp_home):
+        h = _harness(temp_home, cvp_release_hours=0)
+        usage = {
+            "1": _usage7(100, 50, _R_LATER),
+            "2": _usage7(60, 60, _R_LATER),
+            "3": _usage7(0, 0, _R_LATER),
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert _current(h) == "3"
+
+    def test_never_still_holds_it(self, temp_home):
+        h = _harness(temp_home, cvp_policy="never")
+        usage = {
+            "1": _usage7(100, 50, _R_LATER),
+            "2": _usage7(60, 60, _R_LATER),
+            "3": _usage7(0, 0, _R_LATER),
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert _current(h) == "2"
+
+    def test_unreadable_usage_falls_back_on_the_last_known_window(self):
+        assert cvp.has_five_hour({"five_hour": {"pct": 1}})
+        assert not cvp.has_five_hour({"seven_day": {"pct": 1}, "no_five_hour": True}, True)
+        assert cvp.has_five_hour("error", True)
+        assert not cvp.has_five_hour(None, False)
+        assert not cvp.has_five_hour(None, None)  # never seen: stays reserved
+        assert not cvp.held("lastResort", "error", True, None, 100, 12)
+        assert cvp.held("lastResort", "error", None, None, 100, 12)
+        assert cvp.held("never", {"five_hour": {"pct": 1}}, True, 100 + 60, 100, 12)
+        assert not cvp.held("normal", None, None, None, 100, 12)
+
+
 class TestOtherPolicies:
     def test_never(self, temp_home):
         h = _harness(temp_home, cvp_policy="never")
         usage = {
             "1": _usage7(100, 50, _R_LATER),
             "2": _usage7(100, 100, _R_LATER),
-            "3": _usage7(10, 10, _R_LATER),
+            "3": _no5h(10, _R_LATER),
         }
         assert h.tick_with_usage(usage) is not TickOutcome.SWITCHED
         assert _current(h) == "1"
@@ -218,7 +295,7 @@ class TestOtherPolicies:
         usage = {
             "1": _usage7(100, 50, _R_LATER),
             "2": _usage7(60, 60, _R_LATER),
-            "3": _usage7(10, 10, _iso_at(h.clock.now + 3600)),
+            "3": _no5h(10, _iso_at(h.clock.now + 3600)),
         }
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert _current(h) == "2"
@@ -228,7 +305,7 @@ class TestOtherPolicies:
         usage = {
             "1": _usage7(100, 50, _R_LATER),
             "2": _usage7(60, 60, _R_LATER),
-            "3": _usage7(0, 0, _R_LATER),
+            "3": _no5h(0, _R_LATER),
         }
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert _current(h) == "3"
@@ -237,12 +314,12 @@ class TestOtherPolicies:
 class TestManualStrategies:
     def test_best_skips_a_reserved_account(self, temp_home):
         h = _harness(temp_home)
-        usage = {"1": _usage7(80, 80), "2": _usage7(50, 50), "3": _usage7(0, 0)}
+        usage = {"1": _usage7(80, 80), "2": _usage7(50, 50), "3": _no5h(0)}
         assert h.switcher._select_best_switchable("1", (), usage) == ("2", "")
 
     def test_best_falls_back_when_spent(self, temp_home):
         h = _harness(temp_home)
-        usage = {"1": _usage7(100, 100), "2": _usage7(100, 100), "3": _usage7(10, 10)}
+        usage = {"1": _usage7(100, 100), "2": _usage7(100, 100), "3": _no5h(10)}
         assert h.switcher._select_best_switchable("1", (), usage) == ("3", "")
 
 

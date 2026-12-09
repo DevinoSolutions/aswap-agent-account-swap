@@ -20,6 +20,11 @@ about to be lost: its weekly reset or plan end is within
 ``autoswitch.cvpReleaseHours`` (default 12, 0 = off). Unused quota there would
 be wasted anyway.
 
+Only an account with no 5-hour window is held back under ``lastResort``
+(owner rule 2026-12-09). One that has a 5-hour window blocks for hours at a
+time, so its week cannot be used up in the last few hours: it is used like any
+other account all week.
+
 Detection reads only stored access tokens and never refreshes one: the usage
 poller keeps them fresh. A failed probe keeps the last answer.
 """
@@ -166,6 +171,36 @@ def probe_due(row: dict | None, now: float) -> bool:
         return True
     wait = ERROR_RECHECK_S if row.get("error") else RECHECK_S
     return now - row["checkedAt"] >= wait
+
+
+def has_five_hour(usage: dict | str | None, known: bool | None = None) -> bool:
+    """Whether the account's plan has a 5-hour window: the live reading when
+    it says either way, else the last known answer (``known``; None = never
+    seen). Such an account is not held in reserve under ``lastResort``."""
+    if isinstance(usage, dict):
+        if isinstance(usage.get("five_hour"), dict):
+            return True
+        if usage.get("no_five_hour") is True:
+            return False
+    return known is True
+
+
+def held(
+    policy: str,
+    usage: dict | str | None,
+    known_five_hour: bool | None,
+    perish_ts: float | None,
+    now: float,
+    release_hours: float,
+) -> bool:
+    """Whether a CVP account is held back from automatic picks right now."""
+    if policy == "normal":
+        return False
+    if policy != "lastResort":
+        return True
+    if has_five_hour(usage, known_five_hour):
+        return False
+    return not released(perish_ts, now, release_hours)
 
 
 def released(perish_ts: float | None, now: float, release_hours: float) -> bool:
