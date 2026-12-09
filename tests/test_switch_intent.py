@@ -19,7 +19,8 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import oauth
-from claude_swap.exceptions import SwitchError
+from claude_swap.credentials import ActiveCredentials
+from claude_swap.exceptions import LockError, SwitchError
 from claude_swap.models import Platform
 from claude_swap.switcher import SWITCH_INTENT_FILENAME, ClaudeAccountSwitcher
 
@@ -416,17 +417,84 @@ class TestRecovery:
         assert nxt.recover_interrupted_switch() == "not-landed"
         assert not _intent_path(nxt).exists()
 
-    def test_empty_keychain_read_stays_pending(self, temp_home):
-        """An empty Keychain read is how a `security` timeout looks."""
+    @pytest.mark.parametrize("read", [
+        ActiveCredentials("", True, True),            # Keychain unreadable
+        ActiveCredentials(_creds(1), False, True),    # file covered a failed read
+        ActiveCredentials(None, False, False),        # file read error
+    ])
+    def test_unavailable_live_store_stays_pending(self, temp_home, read):
+        """Only a live store that could not be READ waits: the bytes (or
+        their absence) say nothing about what landed."""
         s = _setup(temp_home)
         _kill_switch(s, after_write=False)
+        path = _intent_path(s)
+        intent = json.loads(path.read_text(encoding="utf-8"))
+        intent["createdAt"] = time.time() - 86400  # no age cap on unreadable
+        path.write_text(json.dumps(intent), encoding="utf-8")
 
         nxt = _switcher()
         with patch.object(nxt, "_use_keychain", return_value=True), patch.object(
-            nxt, "_read_credentials", return_value=""
+            nxt, "_read_active_credentials", return_value=read
         ):
             assert nxt.recover_interrupted_switch() == "pending"
+        assert path.exists()
+        assert _config_email(temp_home) == "a@example.com"
+
+    @pytest.mark.parametrize(("age", "orphan"), [(86400, True), (1, False)])
+    def test_absent_keychain_credential_is_not_landed(self, temp_home, age, orphan):
+        """A real absence on the Keychain (fresh macOS machine, direct
+        activation killed before the `security` write) goes through the
+        bounded rule: old, or no orphaned writer left -> settled at once."""
+        s = _setup(temp_home)
+        _kill_switch(s, after_write=False)
+        path = _intent_path(s)
+        intent = json.loads(path.read_text(encoding="utf-8"))
+        intent["createdAt"] = time.time() - age
+        path.write_text(json.dumps(intent), encoding="utf-8")
+
+        nxt = _switcher()
+        with patch.object(nxt, "_use_keychain", return_value=True), patch.object(
+            nxt, "_read_active_credentials",
+            return_value=ActiveCredentials("", False, False),
+        ), patch.object(nxt, "_keychain_write_may_be_in_flight", return_value=orphan):
+            assert nxt.recover_interrupted_switch() == "not-landed"
+        assert not path.exists()
+        assert _config_email(temp_home) == "a@example.com"
+
+    def test_absent_credential_never_moves_the_config_back(self, temp_home):
+        """Crash after Step 4, then the live credential is gone: ~/.claude.json
+        names the target, but nothing proves the previous account is live
+        either, so the config is left alone (with a warning)."""
+        s = _setup(temp_home)
+        with _fail_after_config(s, _Killed()):
+            with pytest.raises(_Killed):
+                s.switch_to("2", json_output=True)
+        _live_path(temp_home).unlink()
+
+        nxt = _switcher()
+        with patch.object(nxt._logger, "warning", wraps=nxt._logger.warning) as warn:
+            assert nxt.recover_interrupted_switch() == "not-landed"
+        assert warn.call_count == 1
+        assert "no live credential" in warn.call_args.args[0]
+        assert _config_email(temp_home) == "b@example.com"
+        assert not _intent_path(nxt).exists()
+
+    def test_a_held_lock_is_a_switch_in_progress_not_an_error(self, temp_home):
+        s = _setup(temp_home)
+        _kill_switch(s, after_write=True)
+
+        nxt = _switcher()
+        with patch(
+            "claude_swap.switcher.FileLock",
+            side_effect=LockError("Failed to acquire lock"),
+        ), patch.object(nxt._logger, "error") as error, patch.object(
+            nxt._logger, "info", wraps=nxt._logger.info
+        ) as info:
+            assert nxt.recover_interrupted_switch() == "busy"
+        error.assert_not_called()
+        assert any("will retry next tick" in c.args[0] for c in info.call_args_list)
         assert _intent_path(nxt).exists()
+        assert _config_email(temp_home) == "a@example.com"
 
     def test_keychain_waits_while_a_security_write_may_land(self, temp_home):
         """On the Keychain a not-yet-landed target may still land (the killed

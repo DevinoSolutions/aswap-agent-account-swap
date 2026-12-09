@@ -9180,6 +9180,15 @@ class ClaudeAccountSwitcher:
                 claude_config_lock(),
             ):
                 return self._recover_interrupted_switch_locked(**kwargs)
+        except LockError as e:
+            # Not a failure: the intent most likely belongs to a switch that
+            # is still running (an `aswap switch` holding the lock while a
+            # tick meets its intent). It is left in place for the next try.
+            self._logger.info(
+                f"Interrupted-switch recovery skipped: a switch is in progress "
+                f"({e}); will retry next tick"
+            )
+            return "busy"
         except Exception as e:
             self._logger.error(f"Interrupted-switch recovery failed: {e!r}")
             return "failed"
@@ -9295,17 +9304,20 @@ class ClaudeAccountSwitcher:
           re-done, so ``~/.claude.json`` and the roster name the target.
         - ``"not-landed"`` — the live credential is still the account
           switched away from (fingerprint matches the intent's ``from`` or
-          that slot's stored backup), or, outside the Keychain, there is no
-          live credential at all. If ``~/.claude.json`` already names the
-          target (Step 4 ran, then a rollback restored the credential but
-          not the config), the previous account's ``oauthAccount`` is put
-          back from its config backup (Step 1 wrote it) and the roster's
-          active account with it; otherwise nothing is written.
+          that slot's stored backup), or there is no live credential at all
+          (a real absence, not an unreadable Keychain). If
+          ``~/.claude.json`` already names the target (Step 4 ran, then a
+          rollback restored the credential but not the config) AND the live
+          credential is positively the previous account's, that account's
+          ``oauthAccount`` is put back from its config backup (Step 1 wrote
+          it) and the roster's active account with it. With no live
+          credential the config is left alone and a warning is logged.
         - ``"pending"`` — no decision possible yet; the intent is KEPT and
           nothing is written. Either the live credential could not be read
-          (an empty Keychain read is how a ``security`` timeout looks), or
-          the live store is the macOS Keychain, the credential has not
-          landed, the intent is younger than
+          (the Keychain is unavailable — ``_read_active_credentials`` tells
+          that apart from an absent item — or the file read failed), or the
+          live store is the macOS Keychain, the credential has not landed,
+          the intent is younger than
           ``SWITCH_INTENT_KEYCHAIN_GRACE_S`` and an orphaned ``security``
           process is still running: the child a killed aswap left behind may
           still write the target's credential, and settling first would act
@@ -9345,11 +9357,17 @@ class ClaudeAccountSwitcher:
         to_num = intent["to_num"]
         frm = intent["from"] or {}
 
-        live = self._read_credentials()
-        if live is None or (live == "" and self._use_keychain()):
+        # The classified read, not the plain one: `_read_credentials` answers
+        # "" both for "no credential anywhere" and for "the Keychain could not
+        # be read", and only the second is a reason to wait. A real absence
+        # goes through the bounded not-landed rule below like any other read.
+        active = self._read_active_credentials()
+        live = active.value
+        if live is None or active.keychain_unavailable or active.degraded:
             self._logger.info(
-                "Interrupted switch to account %s: live credential unreadable "
-                "or empty; recovery deferred", to_num,
+                "Interrupted switch to account %s: the live credential is "
+                "unreadable right now (Keychain unavailable or file read "
+                "error); recovery deferred", to_num,
             )
             return "pending"
         live_fp = oauth.credential_fingerprint(live)
@@ -9376,15 +9394,19 @@ class ClaudeAccountSwitcher:
         in_target = live_fp is not None and live_fp in target_fps
         in_from = live_fp is not None and live_fp in from_fps
         landed = in_target and (not in_from or same_slot)
-        # No live credential at all (file store: absent) means the target
-        # never landed either.
+        # No live credential at all (a real absence, in any store) means the
+        # target never landed either — but nor is the previous account's
+        # credential live, so ``positive`` stays False and the config is not
+        # moved back onto it.
         not_landed = (in_from and not in_target) or live_fp is None
+        positive = in_from and not in_target
         neither = live_fp is not None and not in_target and not in_from
         if neither and slot is not None and live_owner is not None:
             owner, looked_up = live_owner
             if looked_up == live:
                 landed = owner == "target"
                 not_landed = owner == "from"
+                positive = not_landed
                 neither = False
                 self._logger.info(
                     "Interrupted switch to account %s: the live credential "
@@ -9410,7 +9432,9 @@ class ClaudeAccountSwitcher:
                     "recovery deferred", to_num, age,
                 )
                 return "pending"
-            return self._settle_not_landed_switch(intent, slot, from_slot, data)
+            return self._settle_not_landed_switch(
+                intent, slot, from_slot, data, positive=positive
+            )
 
         if neither and slot is not None and keep_unresolved:
             return "unresolved"
@@ -9477,15 +9501,32 @@ class ClaudeAccountSwitcher:
         slot: str | None,
         from_slot: str | None,
         data: dict,
+        *,
+        positive: bool,
     ) -> str:
         """Drop an intent whose target credential never landed (or was rolled
         back), first putting ``~/.claude.json`` back on the previous account
-        if Step 4 had already moved it to the target."""
+        if Step 4 had already moved it to the target.
+
+        ``positive``: the live credential is provably the previous account's
+        (fingerprint match, or the owner lookup). Only then is the config
+        moved back. With no live credential at all, ~/.claude.json naming the
+        target is left alone — moving it to an account whose credential is
+        not live either would be a guess — and a warning is logged.
+        """
         to_num = intent["to_num"]
         identity = self._get_current_account()
         names_target = identity is not None and identity == (
             intent["to_email"], intent["to_org"],
         )
+        if names_target and not positive:
+            self._clear_switch_intent()
+            self._logger.warning(
+                "Dropped an interrupted switch to account %s: ~/.claude.json "
+                "names it but no live credential is present, so it was left "
+                "as it is", to_num,
+            )
+            return "not-landed"
         if names_target and from_slot is not None and from_slot != slot:
             frm = intent["from"] or {}
             from_email = str(frm.get("email") or "")
