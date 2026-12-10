@@ -1806,6 +1806,14 @@ class AutoSwitchEngine:
         if not self.dry_run and mono - self._maintained_at >= MAINTAIN_INTERVAL_S:
             self._maintained_at = mono
             snapshots.maintain(self.switcher.backup_dir, _logger)
+        if not self.dry_run:
+            # A switch killed between its credential and config writes (a
+            # previous engine, a CLI switch, or a Keychain write landing after
+            # its parent died) leaves the live credential and ~/.claude.json
+            # naming different accounts. Repaired before this tick reads
+            # either — the first tick doubles as the startup check. One stat
+            # when there is nothing to repair; never raises.
+            self.switcher.recover_interrupted_switch()
         try:
             outcome = self._tick_inner()
         except ClaudeSwitchError as e:
