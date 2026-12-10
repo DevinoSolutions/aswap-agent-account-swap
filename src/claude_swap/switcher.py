@@ -9313,11 +9313,12 @@ class ClaudeAccountSwitcher:
           it) and the roster's active account with it. With no live
           credential the config is left alone and a warning is logged.
         - ``"pending"`` — no decision possible yet; the intent is KEPT and
-          nothing is written. Either the live credential could not be read
-          (the Keychain is unavailable — ``_read_active_credentials`` tells
-          that apart from an absent item — or the file read failed), or the
-          live store is the macOS Keychain, the credential has not landed,
-          the intent is younger than
+          nothing is written; never past ``SWITCH_INTENT_KEYCHAIN_GRACE_S``.
+          Either the live credential could not be read (the Keychain is
+          unavailable or only a possibly stale file covered it —
+          ``_read_active_credentials`` tells that apart from an absent item
+          — or the file read failed), or the live store is the macOS
+          Keychain, the credential has not landed, the intent is younger than
           ``SWITCH_INTENT_KEYCHAIN_GRACE_S`` and an orphaned ``security``
           process is still running: the child a killed aswap left behind may
           still write the target's credential, and settling first would act
@@ -9326,7 +9327,9 @@ class ClaudeAccountSwitcher:
           credential matches neither side. The intent is kept and nothing is
           written, so the caller can look up the token's owner without the
           locks and call again with ``live_owner``.
-        - ``"unknown"`` — the live credential matches neither side (and no
+        - ``"unknown"`` — the live store stayed unreadable past the cap (a
+          degraded read is instead decided on the file bytes it served), or
+          the live credential matches neither side (and no
           owner was resolved), or both, or the target account is no longer
           in the roster. Claude Code may have rotated the live token since
           the kill (a refresh changes the refresh token, so a mismatch does
@@ -9361,15 +9364,33 @@ class ClaudeAccountSwitcher:
         # "" both for "no credential anywhere" and for "the Keychain could not
         # be read", and only the second is a reason to wait. A real absence
         # goes through the bounded not-landed rule below like any other read.
+        # Waiting is bounded like the Keychain-writer wait: a Keychain that is
+        # unreadable for good (SSH session, locked login keychain) must not
+        # keep an intent pending — and every tick paying three locks — for
+        # ever. Past the cap a degraded read is decided on the file bytes it
+        # has; a store with nothing readable drops the intent untouched.
         active = self._read_active_credentials()
         live = active.value
-        if live is None or active.keychain_unavailable or active.degraded:
-            self._logger.info(
-                "Interrupted switch to account %s: the live credential is "
-                "unreadable right now (Keychain unavailable or file read "
-                "error); recovery deferred", to_num,
-            )
-            return "pending"
+        age = time.time() - intent["created"]
+        young = 0 <= age < SWITCH_INTENT_KEYCHAIN_GRACE_S
+        unreadable = live is None or active.keychain_unavailable
+        if unreadable or active.degraded:
+            if young:
+                self._logger.info(
+                    "Interrupted switch to account %s: the live credential is "
+                    "unreadable right now (Keychain unavailable or file read "
+                    "error); recovery deferred", to_num,
+                )
+                return "pending"
+            if unreadable:
+                self._clear_switch_intent()
+                self._logger.warning(
+                    "Dropped an interrupted switch to account %s without "
+                    "changes: the live credential has been unreadable for "
+                    "%.0fs (Keychain unavailable or file read error), so "
+                    "~/.claude.json was left as it is", to_num, age,
+                )
+                return "unknown"
         live_fp = oauth.credential_fingerprint(live)
 
         data = self._get_sequence_data() or {}
@@ -9420,10 +9441,9 @@ class ClaudeAccountSwitcher:
             )
 
         if not_landed:
-            age = time.time() - intent["created"]
             if (
                 self._use_keychain()
-                and 0 <= age < SWITCH_INTENT_KEYCHAIN_GRACE_S
+                and young
                 and self._keychain_write_may_be_in_flight()
             ):
                 self._logger.info(

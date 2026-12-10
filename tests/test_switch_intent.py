@@ -417,20 +417,27 @@ class TestRecovery:
         assert nxt.recover_interrupted_switch() == "not-landed"
         assert not _intent_path(nxt).exists()
 
-    @pytest.mark.parametrize("read", [
+    _UNREADABLE = [
         ActiveCredentials("", True, True),            # Keychain unreadable
-        ActiveCredentials(_creds(1), False, True),    # file covered a failed read
+        ActiveCredentials(_creds(2), False, True),    # file covered a failed read
         ActiveCredentials(None, False, False),        # file read error
-    ])
-    def test_unavailable_live_store_stays_pending(self, temp_home, read):
-        """Only a live store that could not be READ waits: the bytes (or
-        their absence) say nothing about what landed."""
-        s = _setup(temp_home)
-        _kill_switch(s, after_write=False)
+    ]
+
+    @staticmethod
+    def _age_intent(s: ClaudeAccountSwitcher, seconds: float) -> Path:
         path = _intent_path(s)
         intent = json.loads(path.read_text(encoding="utf-8"))
-        intent["createdAt"] = time.time() - 86400  # no age cap on unreadable
+        intent["createdAt"] = time.time() - seconds
         path.write_text(json.dumps(intent), encoding="utf-8")
+        return path
+
+    @pytest.mark.parametrize("read", _UNREADABLE)
+    def test_unreadable_live_store_waits_under_the_cap(self, temp_home, read):
+        """A live store that could not be READ waits while the intent is
+        young: the bytes (or their absence) may not be what landed."""
+        s = _setup(temp_home)
+        _kill_switch(s, after_write=True)
+        path = self._age_intent(s, 5)
 
         nxt = _switcher()
         with patch.object(nxt, "_use_keychain", return_value=True), patch.object(
@@ -439,6 +446,40 @@ class TestRecovery:
             assert nxt.recover_interrupted_switch() == "pending"
         assert path.exists()
         assert _config_email(temp_home) == "a@example.com"
+
+    def test_degraded_read_is_decided_on_its_bytes_past_the_cap(self, temp_home):
+        """A Keychain unreadable for good (SSH session, locked keychain)
+        degrades every read to the file: past the cap those bytes decide."""
+        s = _setup(temp_home)
+        _kill_switch(s, after_write=True)
+        path = self._age_intent(s, 86400)
+
+        nxt = _switcher()
+        with patch.object(nxt, "_use_keychain", return_value=True), patch.object(
+            nxt, "_read_active_credentials",
+            return_value=ActiveCredentials(_creds(2), False, True),
+        ), patch.object(nxt, "_keychain_write_may_be_in_flight", return_value=True):
+            assert nxt.recover_interrupted_switch() == "rolled-forward"
+        assert not path.exists()
+        assert _config_email(temp_home) == "b@example.com"
+        assert _active(nxt) == 2
+
+    @pytest.mark.parametrize("read", [_UNREADABLE[0], _UNREADABLE[2]])
+    def test_unreadable_live_store_is_dropped_past_the_cap(self, temp_home, read):
+        s = _setup(temp_home)
+        _kill_switch(s, after_write=True)
+        path = self._age_intent(s, 86400)
+
+        nxt = _switcher()
+        with patch.object(nxt, "_use_keychain", return_value=True), patch.object(
+            nxt, "_read_active_credentials", return_value=read
+        ), patch.object(nxt._logger, "warning", wraps=nxt._logger.warning) as warn:
+            assert nxt.recover_interrupted_switch() == "unknown"
+        assert not path.exists()
+        assert warn.call_count == 1
+        assert "unreadable for" in warn.call_args.args[0]
+        assert _config_email(temp_home) == "a@example.com"
+        assert _active(nxt) == 1
 
     @pytest.mark.parametrize(("age", "orphan"), [(86400, True), (1, False)])
     def test_absent_keychain_credential_is_not_landed(self, temp_home, age, orphan):
