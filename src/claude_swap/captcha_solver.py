@@ -152,7 +152,11 @@ async def solve_funcaptcha_on_nd_tab(
     """
     from playwright.async_api import async_playwright
 
-    ws_url = nd_tab.browser.connection.ws_url
+    # nodriver keeps the browser-level CDP URL on Browser.websocket_url;
+    # Browser.connection can be None (12-21 crash: 'NoneType' has no attribute 'ws_url').
+    browser = nd_tab.browser
+    conn = getattr(browser, "connection", None)
+    ws_url = getattr(browser, "websocket_url", None) or getattr(conn, "ws_url", None)
     if not ws_url:
         _log.warning("no CDP endpoint on nodriver browser")
         return False
