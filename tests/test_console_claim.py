@@ -316,7 +316,15 @@ class TestPushProxy:
         assert sent["headers"]["Authorization"] == f"Bearer {FAKE_ADMIN}"
         assert sent["headers"]["x-api-key"] == FAKE_ADMIN
         assert sent["body"] == {"key": FAKE_KEY, "label": "cool", "org": API_ORG, "by": "aswap claim-due",
-                                "expires_at": "2027-01-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 187.5}
+                                "expires_at": "2027-01-06T17:40:00Z", "expires_is_credit_end": True,
+                                "grant_usd": 200.0, "credit_usd": 187.5}
+
+    def test_an_unknown_end_date_is_not_vouched_for(self, monkeypatch):
+        seen: list = []
+        _serve(monkeypatch, {"/api/admin/paid-keys": (201, self.OK)}, seen)
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        cs.push_paid_key(FAKE_KEY, **{**self.ARGS, "expires_at": None})
+        assert "expires_is_credit_end" not in seen[0]["body"]
 
     def test_credit_usd_is_left_out_when_unknown_and_never_above_the_grant(self, monkeypatch):
         seen: list = []
@@ -491,7 +499,8 @@ class TestClaimDue:
         assert w.linked == [("cool@x.com", API_ORG)]
         assert w.created == [("cool@x.com", API_ORG, "orf-cool")]
         assert w.pushed == [{"key": FAKE_KEY, "label": "cool", "org": API_ORG, "by": "aswap claim-due",
-                             "expires_at": "2027-01-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 200.0}]
+                             "expires_at": "2027-01-06T17:40:00Z", "expires_is_credit_end": True,
+                             "grant_usd": 200.0, "credit_usd": 200.0}]
         out = capsys.readouterr().out
         lines = {line.split(":")[0].strip(): line for line in out.splitlines() if line.strip().startswith("#")}
         assert len(lines) == 4
@@ -1503,8 +1512,8 @@ class TestRenewal:
         assert w.linked == [("cool@x.com", API_ORG)]  # the link itself is never sent again
         assert w.created == [("cool@x.com", API_ORG, "orf-cool"), ("cool@x.com", API_ORG, "orf-cool-20270106")]
         assert w.pushed[-1] == {"key": FAKE_KEY_2, "label": "cool-20270106", "org": API_ORG,
-                                "expires_at": "2027-02-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 200.0,
-                                "by": "aswap claim-due"}
+                                "expires_at": "2027-02-06T17:40:00Z", "expires_is_credit_end": True,
+                                "grant_usd": 200.0, "credit_usd": 200.0, "by": "aswap claim-due"}
         assert w.dpapi == {"anthropic-credit-cool": FAKE_KEY, "anthropic-credit-cool-20270106": FAKE_KEY_2}
         claim = w.claims()["cool@x.com"]
         assert (claim["keySha8"], claim["cycle"], claim["pushed"]) == (FP8_2, "20270106", True)

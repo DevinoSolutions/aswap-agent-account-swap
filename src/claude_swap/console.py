@@ -2500,6 +2500,10 @@ def push_paid_key(raw_key: str, *, label: str, org: str, expires_at: str | None,
     url = _proxy_base() + _PROXY_PAID_KEYS
     fields: dict = {"key": raw_key, "label": proxy_name(label), "org": proxy_name(org),
                     "expires_at": expires_at, "grant_usd": grant_usd, "by": "aswap claim-due"}
+    if expires_at:
+        # The date comes from the claim (the credit's own end). The proxy refuses
+        # a date about 30 days away unless told so: that is a new key's own end.
+        fields["expires_is_credit_end"] = True
     if credit_usd is not None and grant_usd is not None:
         fields["credit_usd"] = max(0.0, min(float(credit_usd), float(grant_usd)))
     headers = {"Authorization": f"Bearer {admin}", "x-api-key": admin,
