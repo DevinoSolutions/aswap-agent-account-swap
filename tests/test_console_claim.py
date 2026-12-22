@@ -1326,13 +1326,78 @@ class TestFailureNotices:
         assert mail[2].startswith("cool@x.com (#1) credit claim failed: --org auto found no linkable org")
         assert mail[2].endswith("Needed: no Console org: run aswap login 1 -c, then the next run links it")
 
-    def test_a_failure_that_names_its_own_fix_gets_no_second_instruction(self, tmp_path, monkeypatch):
+    def test_a_failure_that_names_its_own_fix_gets_no_second_instruction(self):
+        assert cs._needed("no claude.ai session (aswap login 1 --auto)", "1") == ""
+
+    def test_signed_out_accounts_share_one_notice_and_only_when_a_credit_is_due(
+            self, tmp_path, monkeypatch, capsys):
+        """2026-12-21: 12 widget items in one evening, for accounts with nothing to claim."""
+        names = ["noplan@x.com", "later@x.com", "due@x.com", "unknown@x.com"]
+        w = _World(tmp_path, monkeypatch, dict.fromkeys(names, ELIGIBLE))
+        signed_in, w.sw._sessions = w.sw._sessions, bs.SessionStore(tmp_path / "none")
+        w.sw.lapsed_slots = lambda: {"1": 0.0}
+        soon = (cs._now() + timedelta(hours=5)).isoformat()
+        later = (cs._now() + timedelta(days=12)).isoformat()
+        cs._claims_save(tmp_path, {"later@x.com": {"number": "2", "adopted": True, "nextGrantAt": later},
+                                   "due@x.com": {"number": "3", "adopted": True, "nextGrantAt": soon}})
+        for _ in range(2):
+            with pytest.raises(SystemExit):
+                w.run()
+        (widget,), (mail,) = _sent("widget"), _sent("mail")
+        assert widget[2] == "Credit claim failed: signed-out accounts"
+        assert mail[2].startswith("2 account(s) need a sign-in to claim their credit: #3 due@x.com (next credit ")
+        assert mail[2].endswith("Run: aswap login 3 --auto, aswap login 4 --auto")
+        assert "noplan" not in mail[2] and "later" not in mail[2]
+        out = capsys.readouterr().out
+        assert "#1 noplan@x.com: skipped: no claude.ai session (aswap login 1 --auto); no paid plan" in out
+
+        w.sw._sessions = signed_in
+        w.states = dict.fromkeys(names, NO_PLAN)
+        w.run()  # signed in again: the one item is cleared
+        rec = w.claims()[cs.NOTICES_KEY]
+        assert [r["clearedAt"] is not None for n, r in rec.items() if n.startswith(cs._SIGNED_OUT)] == [True]
+
+    @pytest.mark.parametrize("claim, due", [
+        ({"linkedAt": "-3"}, True),                                # linked, no key yet
+        ({"linkedAt": "-3", "keySha8": FP8, "expiresAt": "20"}, True),   # key made, not in the proxy
+        ({"adopted": True, "cycle": "x", "cycleDueAt": "-2"}, True),     # a renewal begun, no key yet
+        ({"linkedAt": "-40"}, False),                              # that credit is over
+        ({"linkedAt": "-3", "keySha8": FP8, "expiresAt": "20", "pushed": True}, False),
+        ({"adopted": True}, False)])
+    def test_an_unfinished_claim_is_due_even_with_no_plan_and_a_far_next_date(
+            self, tmp_path, monkeypatch, claim, due):
+        def at(days):
+            return (cs._now() + timedelta(days=int(days))).isoformat()
+
         w = _World(tmp_path, monkeypatch, {"cool@x.com": ELIGIBLE})
-        w.sw._sessions = bs.SessionStore(tmp_path / "none")
+        dates = {k: at(v) if k in ("linkedAt", "expiresAt", "cycleDueAt") else v for k, v in claim.items()}
+        monkeypatch.setattr(cs, "_claim_pushed", lambda c: bool(c.get("pushed")))
+        for lapsed in ({}, {"1": 0.0}):
+            w.sw.lapsed_slots = lambda lapsed=lapsed: lapsed
+            assert cs._signed_out_due(w.sw, "1", {**dates, "nextGrantAt": at(25)}, True)[0] is due
+
+    def test_signing_out_clears_the_old_sign_in_item_and_no_other_failure(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"cool@x.com": self.NO_ORG})
         with pytest.raises(SystemExit):
             w.run()
-        line = _sent("mail")[0][2]
-        assert line == "cool@x.com (#1) credit claim failed: no claude.ai session (aswap login 1 --auto)"
+        claims = w.claims()
+        old = cs._fail_note("cool@x.com", "1", "no claude.ai session (aswap login 1 --auto)", 1)
+        claims[cs.NOTICES_KEY][f"cool@x.com|{old['key']}"] = {
+            "at": bs._now_iso(), "ts": cs.time.time(), "kind": "failure", "line": old["line"], "seen": 1,
+            "widget": "sent", "widgetId": "20261221-210003-7ed9", "mail": "sent"}
+        cs._claims_save(tmp_path, claims)
+        w.sw._sessions = bs.SessionStore(tmp_path / "none")
+        w.sw.lapsed_slots = lambda: {"1": 0.0}
+        w.run()
+        cleared = {("session" in r["line"]): bool(r.get("clearedAt")) for r in w.claims()[cs.NOTICES_KEY].values()}
+        assert cleared == {True: True, False: False}
+
+    def test_nothing_due_sends_nothing_and_is_not_a_failed_run(self, tmp_path, monkeypatch):
+        w = _World(tmp_path, monkeypatch, {"noplan@x.com": ELIGIBLE})
+        w.sw._sessions = bs.SessionStore(tmp_path / "none")
+        w.sw.lapsed_slots = lambda: {"1": 0.0}
+        w.run()
+        assert NOTICES == []
 
     def test_a_sign_in_wall_asks_for_a_sign_in_by_hand(self, tmp_path, monkeypatch):
         assert cs._needed("Console sign-in stopped (captcha): a puzzle", "9") == \

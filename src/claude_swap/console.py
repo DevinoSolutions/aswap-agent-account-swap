@@ -2821,6 +2821,7 @@ _REMIND_AHEAD = timedelta(hours=24)
 _PLAN_CREDIT_USD = {"Ultra": "200"}  # Team's credit depends on the seats: only the Billing read knows it
 _WIDGET_REASON = {"reminder": "Credit claimable tomorrow", "success": "Credit claimed",
                   "warning": "Credit key needs a look", "failure": "Credit claim failed"}
+_SIGNED_OUT = "signed-out accounts"  # the one account-less notice: every account a sign-in keeps from its credit
 
 
 def _usd(value: object) -> str:
@@ -3012,8 +3013,13 @@ def _deliver(rec: dict, email: str, num: str) -> str:
     return ", ".join(did)
 
 
-def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dict], *, clean: bool) -> None:
-    """Record and send one account's notices of this run."""
+def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dict], *, clean: bool,
+                   signed_out: bool = False) -> None:
+    """Record and send one account's notices of this run.
+
+    A signed-out run is over with the account's old sign-in failures (the
+    shared notice speaks for them now) and says nothing about its others.
+    """
     if getattr(args, "no_notify", False):
         return
     if not args.yes:
@@ -3026,7 +3032,8 @@ def _claim_notices(sw, claims: dict, args, num: str, email: str, notes: list[dic
     before = json.dumps(notices, sort_keys=True)
     now = time.time()
     live = {f"{email}|{note['key']}" for note in notes}
-    mine = [n for n in notices if n.startswith(f"{email}|fail:") and n not in live]
+    mine = [n for n in notices if n.startswith(f"{email}|fail:") and n not in live
+            and (not signed_out or "claude.ai session" in str(notices[n].get("line")))]
     for name in mine if clean else ():
         rec = notices[name]
         if "widget" not in rec and "mail" not in rec:
@@ -3157,19 +3164,59 @@ def _claim_linked(sw, num: str, email: str, state: CreditLink, args, claims: dic
     return f"linked to {state.console_org_name} earlier; " + _claim_finish(sw, num, email, claims, args, ctx)
 
 
+class _SignedOut(ConsoleError):
+    """claude.ai cannot be read for this account: a sign-in is missing, no claim was refused."""
+
+
+def _signed_out_due(sw, num: str, claim: dict | None, push: bool) -> tuple[bool, str]:
+    """Whether a signed-out account has a credit to claim within a day, and why (local data only).
+
+    12 widget items were filed in one evening (2026-12-21) for accounts that
+    had no plan, or whose credit was already claimed and weeks from its next.
+    A claim this command began and has not finished comes first: its credit
+    is live now, whatever the next date says, and outlives a cancelled plan.
+    """
+    if claim and not _cycle_done(claim, push):
+        began = _ts(claim.get("cycleDueAt") or claim.get("linkedAt") or claim.get("linkStartedAt"))
+        ends = _ts(claim.get("expiresAt")) or (began and began + timedelta(days=31))
+        if ends is None or ends > _now():
+            return True, "claimed, but its key is not made or not in the proxy yet"
+    lapsed = getattr(sw, "lapsed_slots", None)
+    if callable(lapsed) and str(num) in lapsed():
+        return False, "no paid plan"
+    when = _ts((claim or {}).get("nextGrantAt"))
+    if when is None:
+        return True, "credit date unknown"
+    text = f"next credit {when.strftime('%Y-%m-%d %H:%MZ')}"
+    return when <= _now() + _REMIND_AHEAD, text
+
+
+def _signed_out_notes(due: list[tuple[str, str, str]]) -> list[dict]:
+    """The one notice for every signed-out account whose credit is due."""
+    if not due:
+        return []
+    who = "; ".join(f"#{num} {email} ({why})" for num, email, why in due)
+    key = hashlib.sha256(",".join(sorted(email for _n, email, _w in due)).encode()).hexdigest()[:8]
+    logins = ", ".join(f"aswap login {num} --auto" for num, _e, _w in due)
+    note = _note(f"fail:{key}", "failure", "")
+    # Longer than one account's line on purpose: it is the only notice for all of them.
+    note["line"] = _safe_text(f"{len(due)} account(s) need a sign-in to claim their credit: {who}. Run: {logins}", 1500)
+    return [note]
+
+
 def _claim_one(sw, num: str, email: str, org: str, args, claims: dict, ctx: dict) -> str:
     """One account of ``claim-due``; returns its summary (raises on a failure)."""
-    # With --yes an unreadable account is a failure, not a skip: its credit would go unclaimed unseen.
+    # With --yes the run checks a signed-out account's local dates: its credit must not go unclaimed unseen.
     key = _claude_session(sw, email, org)
     if not key or not org:
         if args.yes:
-            raise ConsoleError(f"no claude.ai session (aswap login {num} --auto)")
+            raise _SignedOut(f"no claude.ai session (aswap login {num} --auto)")
         return f"skipped: no claude.ai session (aswap login {num} --auto)"
     try:
         state = fetch_credit_link(key, org, candidates=True)
     except bs.SessionExpired:
         if args.yes:
-            raise ConsoleError(f"claude.ai session expired (aswap login {num} --auto)") from None
+            raise _SignedOut(f"claude.ai session expired (aswap login {num} --auto)") from None
         return f"skipped: claude.ai session expired (aswap login {num} --auto)"
     if state.status == "linked":
         return _claim_linked(sw, num, email, state, args, claims, ctx)
@@ -3250,17 +3297,26 @@ def _claim_run(sw, args) -> int:
     claims = _claims_load(sw.backup_dir)
     ctx = {"no_login": args.no_login, "logins": 0, "out": print, "notes": []}
     failed = 0
+    signed_out: list[tuple[str, str, str]] = []
     for num, email, org in _accounts(sw, args.accounts):
         if _excluded(num):
             print(f"  #{num} {email}: skipped: never touched by batch operations")
             continue
         ctx["notes"] = []
         trouble: tuple[str, int] | None = None
+        out = False
         try:
             text = _claim_one(sw, num, email, org, args, claims, ctx)
         except ClaimRetry as e:
             trouble = (str(e), _NEED_RETRY)
             text = f"waiting: {e}"
+        except _SignedOut as e:
+            is_due, why = _signed_out_due(sw, num, claims.get(email), args.push_proxy)
+            out = True
+            text = f"{'FAILED' if is_due else 'skipped'}: {e}; {why}"
+            if is_due:
+                failed += 1
+                signed_out.append((num, email, why))
         except bs.LoginWall as e:
             if e.kind in bs.WALL_STOPS_RUN:
                 ctx["no_login"] = True  # about this machine, not the account
@@ -3288,10 +3344,16 @@ def _claim_run(sw, args) -> int:
         if trouble is not None:
             notes.append(_fail_note(email, num, *trouble))
         try:
-            _claim_notices(sw, claims, args, num, email, notes, clean=trouble is None)
+            _claim_notices(sw, claims, args, num, email, notes, clean=trouble is None, signed_out=out)
         except Exception as e:  # noqa: BLE001 - a notice that cannot go out never costs a claim
             warning(f"     notice not sent ({type(e).__name__})")
         sys.stdout.flush()
+    if not args.accounts:  # a run on named accounts does not know about the others
+        try:
+            _claim_notices(sw, claims, args, ", #".join(n for n, _e, _w in signed_out), _SIGNED_OUT,
+                           _signed_out_notes(signed_out), clean=True)
+        except Exception as e:  # noqa: BLE001 - a notice that cannot go out never costs a claim
+            warning(f"     notice not sent ({type(e).__name__})")
     return failed
 
 
