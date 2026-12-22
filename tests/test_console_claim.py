@@ -316,7 +316,35 @@ class TestPushProxy:
         assert sent["headers"]["Authorization"] == f"Bearer {FAKE_ADMIN}"
         assert sent["headers"]["x-api-key"] == FAKE_ADMIN
         assert sent["body"] == {"key": FAKE_KEY, "label": "cool", "org": API_ORG, "by": "aswap claim-due",
-                                "expires_at": "2027-01-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 187.5}
+                                "expires_at": "2027-01-06T17:40:00Z", "expires_is_credit_end": True,
+                                "grant_usd": 200.0, "credit_usd": 187.5}
+
+    def test_an_unknown_end_date_is_not_vouched_for(self, monkeypatch):
+        seen: list = []
+        _serve(monkeypatch, {"/api/admin/paid-keys": (201, self.OK)}, seen)
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        cs.push_paid_key(FAKE_KEY, **{**self.ARGS, "expires_at": None})
+        assert "expires_is_credit_end" not in seen[0]["body"]
+
+    @pytest.mark.parametrize("theirs, code, result, words", [
+        ({"expires_at": "2027-01-11T08:22:00+00:00"}, 200, "pushed", "end date corrected from 2027-01-11"),
+        ({"expires_at": None}, 200, "pushed", "end date corrected from none"),
+        # Not corrected is never "pushed": a later run must try again, or a person look.
+        ({"expires_at": "2027-01-11T08:22:00+00:00"}, 0, "retry", "WRONG END DATE: 2027-01-11"),
+        ({"expires_at": "2027-01-11T08:22:00+00:00"}, 503, "retry", "WRONG END DATE: 2027-01-11"),
+        ({"expires_at": "2027-01-11T08:22:00+00:00"}, 409, "failed", "WRONG END DATE: 2027-01-11"),
+        ({"expires_at": "2027-01-06T17:40:09+00:00"}, None, "pushed", None),   # the same date
+        ({}, None, "pushed", None)])   # an older proxy does not say
+    def test_a_key_it_had_with_another_end_date_is_corrected_or_said(
+            self, monkeypatch, theirs, code, result, words):
+        _serve(monkeypatch, {"/api/admin/paid-keys": (200, {**self.OK, "created": False, **theirs})}, [])
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        sent = []
+        monkeypatch.setattr(cs, "_proxy_set_end_date", lambda *a: (sent.append(a), code)[-1])
+        got = cs.push_paid_key(FAKE_KEY, **self.ARGS)
+        assert got.result == result
+        assert sent == ([(FP8, "2027-01-06T17:40:00Z")] if words else [])
+        assert words in got.why if words else "date" not in got.why.lower()
 
     def test_credit_usd_is_left_out_when_unknown_and_never_above_the_grant(self, monkeypatch):
         seen: list = []
@@ -491,7 +519,8 @@ class TestClaimDue:
         assert w.linked == [("cool@x.com", API_ORG)]
         assert w.created == [("cool@x.com", API_ORG, "orf-cool")]
         assert w.pushed == [{"key": FAKE_KEY, "label": "cool", "org": API_ORG, "by": "aswap claim-due",
-                             "expires_at": "2027-01-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 200.0}]
+                             "expires_at": "2027-01-06T17:40:00Z", "expires_is_credit_end": True,
+                             "grant_usd": 200.0, "credit_usd": 200.0}]
         out = capsys.readouterr().out
         lines = {line.split(":")[0].strip(): line for line in out.splitlines() if line.strip().startswith("#")}
         assert len(lines) == 4
@@ -1503,8 +1532,8 @@ class TestRenewal:
         assert w.linked == [("cool@x.com", API_ORG)]  # the link itself is never sent again
         assert w.created == [("cool@x.com", API_ORG, "orf-cool"), ("cool@x.com", API_ORG, "orf-cool-20270106")]
         assert w.pushed[-1] == {"key": FAKE_KEY_2, "label": "cool-20270106", "org": API_ORG,
-                                "expires_at": "2027-02-06T17:40:00Z", "grant_usd": 200.0, "credit_usd": 200.0,
-                                "by": "aswap claim-due"}
+                                "expires_at": "2027-02-06T17:40:00Z", "expires_is_credit_end": True,
+                                "grant_usd": 200.0, "credit_usd": 200.0, "by": "aswap claim-due"}
         assert w.dpapi == {"anthropic-credit-cool": FAKE_KEY, "anthropic-credit-cool-20270106": FAKE_KEY_2}
         claim = w.claims()["cool@x.com"]
         assert (claim["keySha8"], claim["cycle"], claim["pushed"]) == (FP8_2, "20270106", True)
@@ -2144,17 +2173,26 @@ class TestVerifyKeyWorks:
 
 
 class TestClaimPushVerifiesKey:
-    def test_a_pushed_key_that_fails_verification_is_deleted(self, monkeypatch):
+    @pytest.mark.parametrize("error, kind, words", [
+        (401, cs.ConsoleError, "Anthropic refused"), (400, cs.ConsoleError, "Anthropic refused"),
+        (429, cs.ClaimRetry, "did not answer"), (529, cs.ClaimRetry, "did not answer"),
+        (None, cs.ClaimRetry, "did not answer")])
+    def test_a_test_call_that_fails_never_takes_the_key_off_the_proxy(self, monkeypatch, error, kind, words):
+        # It used to be deleted there, even a working one when the test call only timed out.
+        import urllib.error
         monkeypatch.setattr(cs, "dpapi_decrypt_key", lambda _name: FAKE_KEY)
         monkeypatch.setattr(cs, "push_paid_key", lambda *a, **kw: cs.PushResult("pushed", "HTTP 201", True, ""))
-        monkeypatch.setattr(cs, "_verify_key_works", lambda _key: (False, "HTTP 401"))
-        deleted: list = []
-        monkeypatch.setattr(cs, "_proxy_delete_key", lambda fp8: (deleted.append(fp8), True)[-1])
+        asked: list = []
+
+        def urlopen(req, **_kw):
+            asked.append((req.get_method(), req.full_url))
+            raise urllib.error.HTTPError("url", error, "no", {}, None) if error else TimeoutError("timed out")
+        monkeypatch.setattr(cs.urllib.request, "urlopen", urlopen)
         claim = {"dpapi": "test-dpapi", "keySha8": FP8}
-        with pytest.raises(cs.ConsoleError, match="Anthropic refused"):
+        with pytest.raises(cs.ConsoleError, match=words) as e:
             cs._claim_push("test@test.com", claim)
-        assert deleted == [FP8]
-        assert "pushed" not in claim
+        assert type(e.value) is kind and "pushed" not in claim
+        assert asked == [("POST", "https://api.anthropic.com/v1/messages")]   # nothing sent to the proxy
 
 
 CHAT_ONLY = [{"uuid": "chat-1", "name": "a@x.com's Organization", "capabilities": ["chat", "claude_max"]}]

@@ -11,13 +11,13 @@ import pytest
 from claude_swap import console
 
 
-def test_deleting_a_key_from_the_proxy_sends_a_user_agent(monkeypatch):
+def test_correcting_a_date_on_the_proxy_sends_a_user_agent(monkeypatch):
     monkeypatch.setattr(console, "_proxy_admin_key", lambda: "admin-for-tests")
     resp = MagicMock(status=200)
     resp.__enter__ = lambda s: s
     resp.__exit__ = MagicMock(return_value=False)
     with patch("urllib.request.urlopen", return_value=resp) as op:
-        assert console._proxy_delete_key("abcd1234") is True
+        assert console._proxy_set_end_date("abcd1234", "2027-01-01T20:59:00Z") == 200
     req = op.call_args[0][0]
     ua = req.get_header("User-agent") or ""
     assert ua and not ua.startswith("Python-urllib")

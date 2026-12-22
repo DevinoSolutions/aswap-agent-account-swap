@@ -91,6 +91,23 @@ class TestAddKey:
         assert body["expires_at"] == "2027-01-06T16:47:00Z"
         assert body["grant_usd"] == 200.0
         assert body["credit_usd"] == 199.99
+        assert "expires_is_credit_end" not in body   # never vouched for unasked
+
+    def test_a_key_stored_before_says_which_end_date_it_keeps(self, tmp_path, capsys):
+        key_file = tmp_path / "key.txt"
+        key_file.write_text(FAKE_API_KEY)
+        with patch.object(pa, "_api", return_value={"fp8": _fp8(FAKE_API_KEY), "created": False,
+                                                    "expires_at": "2027-01-07T08:22:00+00:00"}) as api:
+            pa.proxy_command(["add-key", "--key-file", str(key_file), "--credit-ends-then",
+                              "--expires-at", "2027-01-01T20:59:00Z"])
+        assert api.call_args[0][3]["expires_is_credit_end"] is True
+        out = capsys.readouterr().out
+        assert "2027-01-07T08:22:00+00:00" in out and "set-end-date" in out
+
+    def test_the_help_asks_for_the_credits_end(self, capsys):
+        with pytest.raises(SystemExit):
+            pa.proxy_command(["add-key", "--help"])
+        assert "when the CREDIT ends" in " ".join(capsys.readouterr().out.split())
 
     def test_add_key_missing_file(self, tmp_path, capsys):
         with pytest.raises(SystemExit):
@@ -227,3 +244,18 @@ class TestNoSubcommand:
     def test_no_action_errors(self, capsys):
         with pytest.raises(SystemExit):
             pa.proxy_command([])
+
+
+class TestSetEndDate:
+    def test_only_the_date_is_sent_and_both_dates_are_printed(self, capsys):
+        with patch.object(pa, "_api", return_value={"expires_at_was": "old", "expires_at": "new"}) as api:
+            pa.proxy_command(["set-end-date", "50ff1f1e", "2027-01-01T20:59:00Z"])
+        method, url, _key, body = api.call_args[0]
+        assert (method, body) == ("PATCH", {"expires_at": "2027-01-01T20:59:00Z"})
+        assert url.endswith("/api/admin/paid-keys/50ff1f1e")
+        assert "was=old now=new" in capsys.readouterr().out
+
+    def test_a_bad_fingerprint_sends_nothing(self):
+        with patch.object(pa, "_api") as api, pytest.raises(SystemExit):
+            pa.proxy_command(["set-end-date", "../x", "2027-01-01T20:59:00Z"])
+        api.assert_not_called()
