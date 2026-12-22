@@ -326,6 +326,24 @@ class TestPushProxy:
         cs.push_paid_key(FAKE_KEY, **{**self.ARGS, "expires_at": None})
         assert "expires_is_credit_end" not in seen[0]["body"]
 
+    @pytest.mark.parametrize("theirs, patched, words", [
+        ("2027-01-11T08:22:00+00:00", True, "end date corrected from 2027-01-11"),
+        ("2027-01-11T08:22:00+00:00", False, "WRONG END DATE there: 2027-01-11"),
+        ("2027-01-06T17:40:09+00:00", True, None), (None, True, None)])
+    def test_a_key_it_had_with_another_end_date_is_corrected_or_said(
+            self, monkeypatch, theirs, patched, words):
+        _serve(monkeypatch, {"/api/admin/paid-keys": (200, {**self.OK, "created": False, "expires_at": theirs})}, [])
+        monkeypatch.setenv("ORF_ADMIN_KEY", FAKE_ADMIN)
+        sent = []
+        monkeypatch.setattr(cs, "_proxy_key_call", lambda *a: (sent.append(a), patched)[-1])
+        got = cs.push_paid_key(FAKE_KEY, **self.ARGS)
+        assert got.result == "pushed"
+        if words is None:
+            assert sent == [] and "date" not in got.why.lower()
+        else:
+            assert words in got.why
+            assert sent == [("PATCH", FP8, {"expires_at": "2027-01-06T17:40:00Z", "expires_is_credit_end": True})]
+
     def test_credit_usd_is_left_out_when_unknown_and_never_above_the_grant(self, monkeypatch):
         seen: list = []
         _serve(monkeypatch, {"/api/admin/paid-keys": (200, self.OK)}, seen)

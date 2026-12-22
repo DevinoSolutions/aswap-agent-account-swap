@@ -2525,7 +2525,15 @@ def push_paid_key(raw_key: str, *, label: str, org: str, expires_at: str | None,
         if answer.get("fp8") != key_fingerprint(raw_key):
             return PushResult("retry", f"proxy HTTP {status} did not confirm this key")
         usable = answer.get("usable") if isinstance(answer.get("usable"), bool) else None
-        return PushResult("pushed", f"HTTP {status}" + (f", {said}" if said else ""), usable,
+        dated = ""
+        if _other_date(answer.get("expires_at"), expires_at):
+            # It had this key already, with another end date (one typed by hand):
+            # the claim's is the credit's own. Only the date changes, never the key.
+            was = _safe_text(answer.get("expires_at"))
+            fixed = _proxy_set_end_date(key_fingerprint(raw_key), expires_at)
+            dated = (f", end date corrected from {was} to {expires_at}" if fixed else
+                     f", WRONG END DATE there: {was}, the credit ends {expires_at}")
+        return PushResult("pushed", f"HTTP {status}" + (f", {said}" if said else "") + dated, usable,
                           _safe_text(answer.get("why")))
     if status == 409:
         # "Already there" counts only when the proxy lists this very key.
@@ -2555,16 +2563,35 @@ def _verify_key_works(raw_key: str) -> tuple[bool, str]:
         return False, str(e)[:80]
 
 
+def _other_date(theirs: object, ours: str | None) -> bool:
+    """Both dates are known and more than an hour apart."""
+    try:
+        a, b = (datetime.fromisoformat(str(x).replace("Z", "+00:00")) for x in (theirs, ours))
+        return bool(theirs and ours) and abs((a - b).total_seconds()) > 3600
+    except (TypeError, ValueError):
+        return False
+
+
 def _proxy_delete_key(fp8: str) -> bool:
     """DELETE a key from the proxy store by fp8. Returns True on success."""
+    return _proxy_key_call("DELETE", fp8)
+
+
+def _proxy_set_end_date(fp8: str, expires_at: str | None) -> bool:
+    """Correct a stored key's end date, the credit's own, and nothing else. True on success."""
+    return _proxy_key_call("PATCH", fp8, {"expires_at": expires_at, "expires_is_credit_end": True})
+
+
+def _proxy_key_call(method: str, fp8: str, body: dict | None = None) -> bool:
     admin = _proxy_admin_key()
     if not admin:
         return False
     url = _proxy_base() + _PROXY_PAID_KEYS + f"/{fp8}"
-    req = urllib.request.Request(url, method="DELETE",
+    req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body else None,
                                  headers={"x-api-key": admin, "Accept": "application/json",
+                                          "Content-Type": "application/json",
                                           # urllib's default UA gets Cloudflare 1010
-                                          "User-Agent": "aswap-proxy-delete"})
+                                          "User-Agent": f"aswap-proxy-{method.lower()}"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return 200 <= resp.status < 300
