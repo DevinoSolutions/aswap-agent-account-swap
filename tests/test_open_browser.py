@@ -61,7 +61,7 @@ def test_url_building():
 def test_refuses_cvp_account():
     with patch("claude_swap.switcher.ClaudeAccountSwitcher") as mock_sw_cls:
         sw = mock_sw_cls.return_value
-        sw.resolve_account.return_value = ("14", "amin.devino@outlook.com", "org")
+        sw.resolve_account.return_value = ("14", "person.name@outlook.com", "org")
         from claude_swap.open_browser import open_command
         with _catch_exit() as caught:
             open_command(["14"])
