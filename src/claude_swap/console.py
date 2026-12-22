@@ -2526,13 +2526,17 @@ def push_paid_key(raw_key: str, *, label: str, org: str, expires_at: str | None,
             return PushResult("retry", f"proxy HTTP {status} did not confirm this key")
         usable = answer.get("usable") if isinstance(answer.get("usable"), bool) else None
         dated = ""
-        if _other_date(answer.get("expires_at"), expires_at):
-            # It had this key already, with another end date (one typed by hand):
+        if "expires_at" in answer and _other_date(answer["expires_at"], expires_at):
+            # It had this key already, with another end date (one typed by hand) or none:
             # the claim's is the credit's own. Only the date changes, never the key.
-            was = _safe_text(answer.get("expires_at"))
-            fixed = _proxy_set_end_date(key_fingerprint(raw_key), expires_at)
-            dated = (f", end date corrected from {was} to {expires_at}" if fixed else
-                     f", WRONG END DATE there: {was}, the credit ends {expires_at}")
+            was = _safe_text(answer["expires_at"]) or "none"
+            code = _proxy_set_end_date(key_fingerprint(raw_key), expires_at)
+            if not 200 <= code < 300:
+                # Not "pushed": that would end the retries and hide the wrong date.
+                return PushResult("failed" if 400 <= code < 500 and code != 429 else "retry",
+                                  f"it has the key with a WRONG END DATE: {was}, the credit ends "
+                                  f"{expires_at}; correcting it failed ({f'HTTP {code}' if code else 'no answer'})")
+            dated = f", end date corrected from {was} to {expires_at}"
         return PushResult("pushed", f"HTTP {status}" + (f", {said}" if said else "") + dated, usable,
                           _safe_text(answer.get("why")))
     if status == 409:
@@ -2547,8 +2551,9 @@ def push_paid_key(raw_key: str, *, label: str, org: str, expires_at: str | None,
     return PushResult("retry" if status >= 500 or status == 429 else "failed", why)
 
 
-def _verify_key_works(raw_key: str) -> tuple[bool, str]:
-    """One minimal Anthropic API call. Returns (ok, reason). Never prints the key."""
+def _verify_key_works(raw_key: str) -> tuple[bool | None, str]:
+    """One minimal Anthropic API call: ``(works, reason)``, ``None`` when it could not
+    tell (no answer, 429, 5xx). Never prints the key."""
     try:
         body = json.dumps({"model": "claude-haiku-5-5", "max_tokens": 1,
                            "messages": [{"role": "user", "content": "hi"}]}).encode()
@@ -2558,45 +2563,43 @@ def _verify_key_works(raw_key: str) -> tuple[bool, str]:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return True, f"HTTP {resp.status}"
     except urllib.error.HTTPError as e:
-        return False, f"HTTP {e.code}"
+        return (None if e.code >= 500 or e.code == 429 else False), f"HTTP {e.code}"
     except Exception as e:
-        return False, str(e)[:80]
+        return None, str(e)[:80]
 
 
 def _other_date(theirs: object, ours: str | None) -> bool:
-    """Both dates are known and more than an hour apart."""
+    """Ours is known, and theirs is none or more than an hour from it."""
     try:
-        a, b = (datetime.fromisoformat(str(x).replace("Z", "+00:00")) for x in (theirs, ours))
-        return bool(theirs and ours) and abs((a - b).total_seconds()) > 3600
+        b = datetime.fromisoformat(str(ours).replace("Z", "+00:00"))
+        if theirs is None:
+            return True
+        a = datetime.fromisoformat(str(theirs).replace("Z", "+00:00"))
+        return abs((a - b).total_seconds()) > 3600
     except (TypeError, ValueError):
         return False
 
 
-def _proxy_delete_key(fp8: str) -> bool:
-    """DELETE a key from the proxy store by fp8. Returns True on success."""
-    return _proxy_key_call("DELETE", fp8)
-
-
-def _proxy_set_end_date(fp8: str, expires_at: str | None) -> bool:
-    """Correct a stored key's end date, the credit's own, and nothing else. True on success."""
-    return _proxy_key_call("PATCH", fp8, {"expires_at": expires_at, "expires_is_credit_end": True})
-
-
-def _proxy_key_call(method: str, fp8: str, body: dict | None = None) -> bool:
+def _proxy_set_end_date(fp8: str, expires_at: str | None) -> int:
+    """Correct a stored key's end date, the credit's own, and nothing else.
+    The HTTP status, 0 when there was no answer."""
     admin = _proxy_admin_key()
     if not admin:
-        return False
+        return 0
     url = _proxy_base() + _PROXY_PAID_KEYS + f"/{fp8}"
-    req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body else None,
+    body = json.dumps({"expires_at": expires_at, "expires_is_credit_end": True}).encode()
+    req = urllib.request.Request(url, method="PATCH", data=body,
                                  headers={"x-api-key": admin, "Accept": "application/json",
                                           "Content-Type": "application/json",
                                           # urllib's default UA gets Cloudflare 1010
-                                          "User-Agent": f"aswap-proxy-{method.lower()}"})
+                                          "User-Agent": "aswap-proxy-date"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return 200 <= resp.status < 300
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
-        return False
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except (urllib.error.URLError, OSError):
+        return 0
 
 
 def _credit_user(email: str) -> str:
@@ -2750,12 +2753,16 @@ def _claim_push(email: str, claim: dict) -> tuple[bool, str]:
         credit_usd=claim.get("creditUsd"),
     )
     if pushed.result == "pushed":
+        # Whatever this says, the key stays on the proxy: no key is ever deleted without a
+        # person's yes. The proxy tested it before storing it and skips one that is refused.
         ok, verify_why = _verify_key_works(raw)
+        if ok is None:
+            raise ClaimRetry(f"proxy: has the key, but Anthropic did not answer the test call "
+                             f"({verify_why}); the next run tests it again")
         if not ok:
-            _proxy_delete_key(claim["keySha8"])
             raise ConsoleError(
-                f"key was stored on the proxy but Anthropic refused it ({verify_why}); "
-                "deleted from proxy — the key may be revoked or the org has no credit")
+                f"the proxy has the key but Anthropic refused it ({verify_why}): it may be revoked "
+                "or the org has no credit. It was not deleted")
         claim.update(pushed=True, pushedSha8=claim["keySha8"], pushedAt=bs._now_iso(),
                      prodUsable=pushed.usable, prodWhy=pushed.usable_why)
         claim.pop("pushPending", None)
