@@ -1449,7 +1449,10 @@ _PLAIN_BUTTON_JS = (
     "   && getComputedStyle(e).opacity !== '0';"
     " if ([...document.querySelectorAll('iframe')].some(f => on(f) && f.getBoundingClientRect().height > 30"
     "   && /hcaptcha|recaptcha|arkose|funcaptcha|challenges\\.cloudflare/i.test(f.src || ''))) return '';"
-    " if (/couldn.t|could not|can.t|cannot|unable|expired|invalid|no longer|error|wrong|denied|suspend|disabled/i"
+    # Cloudflare's widget hides its frame from the page; its field does not.
+    " if (document.querySelector('.cf-turnstile, [name=\"cf-turnstile-response\"]')) return '';"
+    " if (/couldn.t|could not|can.t|cannot|unable|expired|invalid|no longer|already|too many|try again"
+    "|error|wrong|denied|suspend|disabled/i"
     "   .test((document.body && document.body.innerText) || '')) return '';"
     " const b = [...document.querySelectorAll('button')].find(b => !b.disabled && on(b)"
     "   && /^(continue|sign in|log in|confirm)$/i.test((b.innerText || '').trim()));"
@@ -1476,7 +1479,7 @@ _PAGE_JS = (
     "      .some(x => p.startsWith(x))) return {path: p.split('/').slice(0, 2).join('/')};"
     " const all = (document.body && document.body.innerText) || '';"
     " return {path: p, title: document.title, text: all.slice(0, 4000),"
-    "  cut: all.length > 4000 || [...document.querySelectorAll('input')].some(i => i.value"
+    "  cut: all.length > 4000 || [...document.querySelectorAll('input, textarea')].some(i => i.value"
     "    && !['hidden', 'submit', 'button', 'checkbox', 'radio'].includes(i.type)),"
     "  buttons: [...document.querySelectorAll('button')].filter(b => b.getClientRects().length)"
     "    .map(b => (b.innerText || '').trim().slice(0, 60) + (b.disabled ? ' (disabled)' : '')).slice(0, 20),"
@@ -1541,7 +1544,9 @@ async def _nd_write_page(tab, folder: Path, email: str) -> Path:
     if "text" in page and plain and not page.get("cut", True):
         try:
             png = await tab.send(cdp.page.capture_screenshot("png"))
-            path.with_suffix(".png").write_bytes(base64.b64decode(png))
+            # The page may have moved on meanwhile: keep the photo only of what was read.
+            if json.loads(await tab.evaluate(_PAGE_JS, return_by_value=True)) == page:
+                path.with_suffix(".png").write_bytes(base64.b64decode(png))
         except Exception:
             pass  # the text is saved
     return path

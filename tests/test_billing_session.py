@@ -601,6 +601,22 @@ class TestPageEvidence:
         path, _ = self._save(tmp_path, "Enter your code", cut=True)
         assert not path.with_suffix(".png").exists()
 
+    def test_a_page_that_moved_on_meanwhile_leaves_no_photo(self, tmp_path):
+        import asyncio
+
+        reads = iter(["Loading...", "Your chats"])
+
+        class Tab:
+            async def evaluate(self, expression, return_by_value=False):
+                return json.dumps({"path": "/login", "title": "Claude", "text": next(reads),
+                                   "cut": False, "buttons": [], "frames": []})
+
+            async def send(self, command):
+                return "cG5n"
+
+        path = asyncio.run(bs._nd_save_page(Tab(), tmp_path, "a@example.com", lambda m: None))
+        assert path.exists() and not path.with_suffix(".png").exists()
+
     def test_a_page_past_the_sign_in_is_only_named(self, tmp_path):
         import asyncio
 
