@@ -68,6 +68,10 @@ class SessionExpired(BillingSessionError):
     """The session key no longer authenticates (signed out / rotated)."""
 
 
+class SessionInvalid(SessionExpired):
+    """The site says the session itself is over (``account_session_invalid``)."""
+
+
 class PermissionDenied(SessionExpired):
     """A 403 ``permission_error``: the session may be fine but lack access.
 
@@ -353,6 +357,10 @@ def error_code(body: str) -> str | None:
     return None
 
 
+# claude.ai sends it as a 403 "permission_error" (seen 2026-12-23).
+_SESSION_INVALID_CODE = "account_session_invalid"
+
+
 def parse_response(status: int, body: str, path: str, *, posted: bool = False, site: str = "claude.ai") -> object:
     """A web-session response as data, or the error it means.
 
@@ -364,6 +372,8 @@ def parse_response(status: int, body: str, path: str, *, posted: bool = False, s
             raise SessionBlocked(f"{site} refused ({status}); retry later")
         if status == 404:
             raise FileNotFoundError(path)
+        if status in (401, 403) and error_code(body) == _SESSION_INVALID_CODE:
+            raise SessionInvalid(f"{site} session is over ({status})")
         if status == 403 and '"permission_error"' in body:
             raise PermissionDenied(f"{site} refused access ({status})")
         if status in (401, 403):
@@ -909,6 +919,40 @@ async def _nd_cookies(browser) -> list[dict]:
     ]
 
 
+_SESSION_COOKIES = frozenset({"sessionKeyLC", "lastActiveOrg"})
+
+
+async def _nd_drop_dead_session(browser, orgs_fetch, out, domain: str = "claude.ai") -> bool:
+    """Remove a session the site has ended from the profile; True if one was.
+
+    With such a session still in the profile, claude.ai's login page asks for
+    the old account's data, is refused, and stays blank: no email field ever
+    appears (2026-12-23, one account). Only a session the site itself calls
+    invalid is removed; a block, a timeout or a missing permission leaves it.
+    """
+    from nodriver import cdp
+
+    cookies = await _nd_cookies(browser)
+    key = _session_cookie(cookies, domain)
+    if not key:
+        return False
+    try:
+        orgs_fetch(key)
+    except SessionInvalid:
+        pass
+    except Exception:
+        return False
+    else:
+        return False
+    for c in cookies:
+        ended = c["name"] in _SESSION_COOKIES or (c["name"] == "sessionKey" and c["value"] == key)
+        if ended and c["domain"].lstrip(".").endswith(domain):
+            await browser.main_tab.send(cdp.network.delete_cookies(
+                name=c["name"], domain=c["domain"], path=c["path"]))
+    out("The saved session in this browser profile is over; starting from a clean login page.")
+    return True
+
+
 def _norm_path(value: str) -> str:
     return os.path.normcase(os.path.normpath(value.strip().strip('"')))
 
@@ -921,11 +965,12 @@ def _process_commandlines() -> list[tuple[int, str]]:
                 ["powershell", "-NoProfile", "-Command",
                  "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | "
                  "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, errors="replace", timeout=30,
             ).stdout
         else:
             out = subprocess.run(
-                ["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=15
+                ["ps", "-eo", "pid=,args="], capture_output=True, text=True, errors="replace",
+                timeout=15,
             ).stdout
     except (OSError, subprocess.SubprocessError):
         return []
@@ -1395,6 +1440,118 @@ _WALL_KINDS = {
 }
 
 
+# A page can wait for a plain press before it goes on. Exact labels only, only
+# on the page a sign-in link opens, and never beside a human check or a refusal:
+# the wall check runs in the same script, so the page cannot change in between.
+_PLAIN_BUTTON_JS = (
+    "(() => { if (!location.pathname.startsWith('/magic-link') || " + _WALL_JS + ") return '';"
+    " const on = e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible'"
+    "   && getComputedStyle(e).opacity !== '0';"
+    " if ([...document.querySelectorAll('iframe')].some(f => on(f) && f.getBoundingClientRect().height > 30"
+    "   && /hcaptcha|recaptcha|arkose|funcaptcha|challenges\\.cloudflare/i.test(f.src || ''))) return '';"
+    # Cloudflare's widget hides its frame from the page; its field does not.
+    " if (document.querySelector('.cf-turnstile, [name=\"cf-turnstile-response\"]')) return '';"
+    " if (/couldn.t|could not|can.t|cannot|unable|expired|invalid|no longer|already|too many|try again"
+    "|error|wrong|denied|suspend|disabled/i"
+    "   .test((document.body && document.body.innerText) || '')) return '';"
+    " const b = [...document.querySelectorAll('button')].find(b => !b.disabled && on(b)"
+    "   && /^(continue|sign in|log in|confirm)$/i.test((b.innerText || '').trim()));"
+    " if (!b) return ''; const label = b.innerText.trim(); b.click(); return label; })()"
+)
+
+
+async def _nd_press_plain_button(tab, out) -> bool:
+    """Press the link page's own "Continue" (or alike); True if one was there."""
+    try:
+        label = await tab.evaluate(_PLAIN_BUTTON_JS, return_by_value=True)
+    except Exception:
+        return False  # navigating; look again next poll
+    if not isinstance(label, str) or not label:
+        return False
+    out(f'The sign-in page showed a "{label}" button; pressed it.')
+    return True
+
+
+# Only sign-in pages are described: a signed-in page lists chat titles.
+_PAGE_JS = (
+    "JSON.stringify((() => { const p = location.pathname;"
+    " if (!['/login', '/magic-link', '/verify', '/phone', '/onboarding', '/cdn-cgi/']"
+    "      .some(x => p.startsWith(x))) return {path: p.split('/').slice(0, 2).join('/')};"
+    " const all = (document.body && document.body.innerText) || '';"
+    " return {path: p, title: document.title, text: all.slice(0, 4000),"
+    "  cut: all.length > 4000 || [...document.querySelectorAll('input, textarea')].some(i => i.value"
+    "    && !['hidden', 'submit', 'button', 'checkbox', 'radio'].includes(i.type)),"
+    "  buttons: [...document.querySelectorAll('button')].filter(b => b.getClientRects().length)"
+    "    .map(b => (b.innerText || '').trim().slice(0, 60) + (b.disabled ? ' (disabled)' : '')).slice(0, 20),"
+    "  frames: [...document.querySelectorAll('iframe')].map(f => {"
+    "    try { return new URL(f.src).host } catch { return '' } }).slice(0, 20)}; })())"
+)
+_PAGE_EVIDENCE_KEPT = 10
+
+
+def _page_redacted(text: str) -> str:
+    """Page text without links, addresses, long tokens or anything with a digit
+    in it: a code can be written in many ways, so no digit is kept at all."""
+    text = re.sub(r"\S*(?:://|@|#)\S*", "<hidden>", text)
+    text = re.sub(r"\S*\d\S*", "<hidden>", text)
+    return re.sub(r"[A-Za-z_\-+/=]{24,}", "<hidden>", text)
+
+
+async def _nd_save_page(tab, root: Path, email: str, out) -> Path | None:
+    """What the page showed when a hands-free sign-in stopped, for the next look.
+
+    Title, text, buttons and frame hosts, redacted. A screenshot is added only
+    when nothing had to be hidden, no field was filled in and all the text was
+    read. Never raises and never holds the browser for long: it only explains a
+    failure.
+    """
+    import asyncio
+
+    folder = root / "login-evidence"
+    try:
+        path = await asyncio.wait_for(_nd_write_page(tab, folder, email), 25)
+        out(f"Saved what the page showed: {path}")
+    except Exception:
+        path = None
+    try:
+        for old in sorted(folder.glob("*.json"))[:-_PAGE_EVIDENCE_KEPT]:
+            old.unlink(missing_ok=True)
+            old.with_suffix(".png").unlink(missing_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+async def _nd_write_page(tab, folder: Path, email: str) -> Path:
+    import base64
+
+    from nodriver import cdp
+
+    page = json.loads(await tab.evaluate(_PAGE_JS, return_by_value=True))
+    title, text = page.get("title", ""), page.get("text", "")
+    buttons = page.get("buttons", [])
+    shown = {
+        "at": _now_iso(), "path": _page_redacted(page["path"]),
+        "title": _page_redacted(title), "text": _page_redacted(text),
+        "buttons": [_page_redacted(b) for b in buttons], "frames": page.get("frames", []),
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = f"{time.strftime('%Y%m%dT%H%M%S')}-{re.sub(r'[^A-Za-z0-9.]+', '_', email)}"
+    path = folder / f"{stem}.json"
+    path.write_text(json.dumps(shown, indent=2, ensure_ascii=False), encoding="utf-8")
+    plain = (shown["path"], shown["title"], shown["text"], shown["buttons"]) \
+        == (page["path"], title, text, buttons)
+    if "text" in page and plain and not page.get("cut", True):
+        try:
+            png = await tab.send(cdp.page.capture_screenshot("png"))
+            # The page may have moved on meanwhile: keep the photo only of what was read.
+            if json.loads(await tab.evaluate(_PAGE_JS, return_by_value=True)) == page:
+                path.with_suffix(".png").write_bytes(base64.b64decode(png))
+        except Exception:
+            pass  # the text is saved
+    return path
+
+
 class _WallWatch:
     """Counts consecutive sightings of one page wall.
 
@@ -1482,6 +1639,10 @@ async def _nd_capture_session(
     profile.mkdir(parents=True, exist_ok=True)
 
     browser = await start_browser(profile, exe, email)
+    try:
+        await _nd_drop_dead_session(browser, orgs_fetch, out, site.cookie_domain)
+    except Exception:
+        pass  # the login page still gets its chance
     tab = await browser.get(site.login_url())
     if strict:
         out(f"Signing in to {site.name} as {email} hands-free (up to {int(timeout_s)}s)...")
@@ -1496,6 +1657,7 @@ async def _nd_capture_session(
         await _nd_stop(browser)
         raise
     walls = _WallWatch() if strict else None
+    pressed = False
 
     rejected: set[str] = set()
     deadline = time.monotonic() + timeout_s
@@ -1506,6 +1668,8 @@ async def _nd_capture_session(
                 if wall is not None:
                     raise wall
                 await walls.check(tab)
+                if not walls.kind and not pressed:
+                    pressed = await _nd_press_plain_button(tab, out)
             cookies = await _nd_cookies(browser)
             key = _session_cookie(cookies, site.cookie_domain)
             if key and key not in rejected:
@@ -1555,6 +1719,8 @@ async def _nd_capture_session(
         # The mailbox watcher first: during the browser's shutdown awaits it
         # could still open a link that just arrived.
         _stop_prefill(prefill)
+        if strict:
+            await _nd_save_page(tab, root, email, out)
         await _nd_stop(browser)
         raise
     except Exception as e:
@@ -1586,6 +1752,10 @@ async def _nd_capture_any_session(
     profile.mkdir(parents=True, exist_ok=True)
 
     browser = await start_browser(profile, exe, email_hint or "any account")
+    try:
+        await _nd_drop_dead_session(browser, orgs_fetch, out)
+    except Exception:
+        pass  # the login page still gets its chance
     tab = await browser.get(f"{CLAUDE}/login")
     label = email_hint or "any account"
     out(f"Sign in to claude.ai as {label} in the window that opened (waiting {int(timeout_s)}s)...")

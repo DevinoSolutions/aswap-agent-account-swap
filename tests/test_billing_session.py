@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -429,6 +430,223 @@ class TestPrefillEmail:
     def test_no_email_starts_no_prefill(self):
         assert bs._start_prefill(FakeTab(), None, print) is None
         assert bs._start_prefill(FakeTab(), "7", print) is None
+
+
+_ENDED = json.dumps({"type": "error", "error": {
+    "type": "permission_error", "message": "Invalid authorization",
+    "details": {"error_code": "account_session_invalid"}}})
+
+
+class TestDeadSessionInTheProfile:
+    """2026-12-23: a profile holding a session claude.ai had ended got a blank
+    login page, so the sign-in never found the email field."""
+
+    def _capture(self, tmp_path, monkeypatch, answer):
+        import asyncio
+        from types import SimpleNamespace
+
+        log: list = []
+        jar = [("sessionKey", "old", ".claude.ai"), ("lastActiveOrg", "org", ".claude.ai"),
+               ("cf_clearance", "x", ".claude.ai"), ("sessionKey", "other", ".example.com"),
+               ("sessionKey", "live", "claude.ai")]
+
+        class Tab:
+            async def send(self, command):
+                params = next(command)["params"]
+                log.append(("delete", params["name"], params["domain"]))
+                jar[:] = [c for c in jar if (c[0], c[2]) != (params["name"], params["domain"])]
+
+        class Cookies:
+            async def get_all(self):
+                return [SimpleNamespace(name=n, value=v, domain=d, path="/") for n, v, d in jar]
+
+        class Browser:
+            main_tab, cookies = Tab(), Cookies()
+
+            async def get(self, url):
+                log.append(("open", url))
+                return self.main_tab
+
+        async def start(*a):
+            return Browser()
+
+        async def stop(browser):
+            pass
+
+        monkeypatch.setattr(bs, "start_browser", start)
+        monkeypatch.setattr(bs, "_nd_stop", stop)
+        monkeypatch.setattr(bs, "find_chrome", lambda chrome: "chrome")
+        monkeypatch.setattr(bs, "_start_prefill", lambda *a, **k: None)
+        with pytest.raises(bs.CaptureError):
+            asyncio.run(bs._nd_capture_session(
+                ("a@example.com", None), tmp_path, None, 0, 0, False, lambda m: None,
+                lambda key: answer(), lambda key: None))
+        return log
+
+    def test_an_ended_session_is_removed_before_the_login_page_opens(self, tmp_path, monkeypatch):
+        log = self._capture(
+            tmp_path, monkeypatch, lambda: bs.parse_response(403, _ENDED, "/api/organizations"))
+        assert log == [
+            ("delete", "sessionKey", ".claude.ai"), ("delete", "lastActiveOrg", ".claude.ai"),
+            ("open", bs.CLAUDE_AI_SITE.login_url())]
+
+    @pytest.mark.parametrize("status, body", [
+        (403, '{"error": {"type": "permission_error", "message": "no access"}}'),
+        (403, "<html>blocked</html>"),
+        (429, "{}"),
+        (500, "{}"),
+        (200, "[]"),
+    ])
+    def test_any_other_answer_leaves_the_session_alone(self, tmp_path, monkeypatch, status, body):
+        log = self._capture(
+            tmp_path, monkeypatch, lambda: bs.parse_response(status, body, "/api/organizations"))
+        assert log == [("open", bs.CLAUDE_AI_SITE.login_url())]
+
+
+class TestHandsFreeOnTheLinkPage:
+    def _run(self, tmp_path, monkeypatch, wall=""):
+        import asyncio
+
+        log: list = []
+
+        class Tab:
+            async def evaluate(self, expression, return_by_value=False):
+                if expression == bs._WALL_JS:
+                    return wall
+                if expression == bs._PLAIN_BUTTON_JS:
+                    log.append("press")
+                    return "Continue"
+                return "/magic-link"
+
+        class Browser:
+            async def get(self, url):
+                return Tab()
+
+        async def start(*a):
+            return Browser()
+
+        async def nothing(*a, **k):
+            return []
+
+        async def save(*a):
+            log.append("save")
+
+        async def stop(browser):
+            log.append("stop")
+
+        monkeypatch.setattr(bs, "start_browser", start)
+        monkeypatch.setattr(bs, "_nd_cookies", nothing)
+        monkeypatch.setattr(bs, "_nd_drop_dead_session", nothing)
+        monkeypatch.setattr(bs, "_nd_save_page", save)
+        monkeypatch.setattr(bs, "_nd_stop", stop)
+        monkeypatch.setattr(bs, "_try_solve_captcha", nothing)
+        monkeypatch.setattr(bs, "find_chrome", lambda chrome: "chrome")
+        monkeypatch.setattr(bs, "_start_prefill", lambda *a, **k: None)
+        with pytest.raises(bs.LoginWall) as stopped:
+            asyncio.run(bs._nd_capture_session(
+                ("a@example.com", None), tmp_path, None, 0.3, 0.01, False, lambda m: None,
+                lambda key: [], lambda key: None, strict=True))
+        return log, stopped.value.kind
+
+    def test_the_button_is_pressed_once_and_the_page_saved_before_the_browser_closes(
+            self, tmp_path, monkeypatch):
+        assert self._run(tmp_path, monkeypatch) == (["press", "save", "stop"], bs.WALL_TIMEOUT)
+
+    @pytest.mark.parametrize("wall", ["captcha", "phone", "link"])
+    def test_nothing_is_pressed_on_a_page_that_asks_for_a_person(self, tmp_path, monkeypatch, wall):
+        log, kind = self._run(tmp_path, monkeypatch, wall)
+        assert log == ["save", "stop"] and kind != bs.WALL_TIMEOUT
+
+
+class TestPageEvidence:
+    """2026-12-23: a sign-in stayed on the link page until its time ran out, and
+    nothing said what the page had shown."""
+
+    def _save(self, tmp_path, text, **page):
+        import asyncio
+
+        shown = {"path": "/magic-link", "title": "Claude", "text": text, "cut": False,
+                 "buttons": ["Continue"], "frames": ["newassets.hcaptcha.com"], **page}
+
+        class Tab:
+            async def evaluate(self, expression, return_by_value=False):
+                return json.dumps(shown)
+
+            async def send(self, command):
+                return "cG5n"
+
+        said: list = []
+        path = asyncio.run(bs._nd_save_page(Tab(), tmp_path, "a@example.com", said.append))
+        return path, said
+
+    def test_text_buttons_and_a_screenshot_are_saved(self, tmp_path):
+        path, said = self._save(tmp_path, "Loading...")
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert (saved["text"], saved["buttons"]) == ("Loading...", ["Continue"])
+        assert path.with_suffix(".png").read_bytes() == b"png"
+        assert str(path) in said[0]
+
+    @pytest.mark.parametrize("secret", [
+        "123456", "123 456", "123 - 456", "1\n2\n3\n4\n5\n6", "123\u00a0456", "A1B2C3",
+        "https://claude.ai/magic-link#x", "claude.ai/magic-link#abc:def", "abcDEF" * 6,
+        "a@example.com"])
+    def test_a_link_code_or_address_is_hidden_and_never_photographed(self, tmp_path, secret):
+        path, _ = self._save(tmp_path, f"Your code is {secret} for now")
+        text = json.loads(path.read_text(encoding="utf-8"))["text"]
+        assert "<hidden>" in text and not re.search(r"\d", text)
+        assert re.sub(r"<hidden>|\s|-", "", text) == "Yourcodeisfornow"
+        assert not path.with_suffix(".png").exists()
+
+    def test_a_filled_field_or_unread_text_is_never_photographed(self, tmp_path):
+        path, _ = self._save(tmp_path, "Enter your code", cut=True)
+        assert not path.with_suffix(".png").exists()
+
+    def test_a_page_that_moved_on_meanwhile_leaves_no_photo(self, tmp_path):
+        import asyncio
+
+        reads = iter(["Loading...", "Your chats"])
+
+        class Tab:
+            async def evaluate(self, expression, return_by_value=False):
+                return json.dumps({"path": "/login", "title": "Claude", "text": next(reads),
+                                   "cut": False, "buttons": [], "frames": []})
+
+            async def send(self, command):
+                return "cG5n"
+
+        path = asyncio.run(bs._nd_save_page(Tab(), tmp_path, "a@example.com", lambda m: None))
+        assert path.exists() and not path.with_suffix(".png").exists()
+
+    def test_a_page_past_the_sign_in_is_only_named(self, tmp_path):
+        import asyncio
+
+        class Tab:
+            async def evaluate(self, expression, return_by_value=False):
+                return json.dumps({"path": "/chat"})
+
+            async def send(self, command):
+                pytest.fail("a signed-in page was photographed")
+
+        path = asyncio.run(bs._nd_save_page(Tab(), tmp_path, "a@example.com", lambda m: None))
+        assert json.loads(path.read_text(encoding="utf-8"))["text"] == ""
+
+    def test_only_the_last_ten_are_kept(self, tmp_path):
+        folder = tmp_path / "login-evidence"
+        folder.mkdir()
+        for i in range(12):
+            (folder / f"20260101T0000{i:02}-x.json").write_text("{}")
+            (folder / f"20260101T0000{i:02}-x.png").write_text("")
+        self._save(tmp_path, "Loading...")
+        assert len(list(folder.glob("*.json"))) == len(list(folder.glob("*.png"))) == 10
+
+    def test_a_page_that_cannot_be_read_never_hides_the_real_failure(self, tmp_path):
+        import asyncio
+
+        class Tab:
+            async def evaluate(self, *a, **k):
+                raise RuntimeError("gone")
+
+        assert asyncio.run(bs._nd_save_page(Tab(), tmp_path, "a@example.com", print)) is None
 
 
 class CheckingTab(FakeTab):
