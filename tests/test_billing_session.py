@@ -341,14 +341,17 @@ class FakeElement:
 
 
 class FakeTab:
-    def __init__(self, has_form=True):
+    """Like nodriver's Tab: ``select`` returns None, and does not raise, when
+    nothing matches in time."""
+
+    def __init__(self, has_form=True, has_button=True):
         self.log: list = []
-        self._has_form = has_form
+        self._has_form, self._has_button = has_form, has_button
 
     async def select(self, selector, timeout=10):
-        if not self._has_form:
-            raise TimeoutError(selector)
         name = "email" if selector == bs._EMAIL_INPUT else "continue"
+        if not (self._has_form if name == "email" else self._has_button):
+            return None
         return FakeElement(self.log, name)
 
     async def send(self, command):
@@ -376,6 +379,42 @@ class TestPrefillEmail:
         ok, messages = self._run(tab)
         assert not ok
         assert tab.log == [] and messages == []
+
+    def _auto(self, tab, monkeypatch):
+        import asyncio
+
+        class Inbox:
+            address = "box@example.com"
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(bs, "_snapshot_inboxes", lambda root, out: ([Inbox()], [None]))
+        monkeypatch.setattr(bs, "_await_link", lambda *a: pytest.fail("no email was submitted"))
+        with pytest.raises(bs.LoginWall) as wall:
+            asyncio.run(bs._nd_prefill_email(
+                tab, "a@example.com", lambda m: None, wait_s=0, check_wait_s=0, strict=True))
+        return str(wall.value)
+
+    def test_hands_free_names_the_page_that_shows_no_form(self, monkeypatch):
+        class Elsewhere(FakeTab):
+            async def evaluate(self, expression, return_by_value=False):
+                return "/new (Claude)"
+
+        assert "did not show its email sign-in form (on /new (Claude))" in self._auto(
+            Elsewhere(has_form=False), monkeypatch)
+
+    def test_hands_free_names_a_missing_continue_button(self, monkeypatch):
+        # 2026-12-23: #15 and #26 stopped with "could not submit the email: AttributeError".
+        tab = FakeTab(has_button=False)
+        said = self._auto(tab, monkeypatch)
+        assert "the Continue button did not appear within" in said
+        assert "AttributeError" not in said
+        assert ("click", "continue") not in tab.log
+
+    def test_a_person_can_finish_when_the_button_is_missing(self):
+        ok, _ = self._run(FakeTab(has_button=False))
+        assert not ok
 
     def test_capture_and_mint_share_one_event_loop(self):
         # A nodriver browser is bound to the loop that started it: the mint
