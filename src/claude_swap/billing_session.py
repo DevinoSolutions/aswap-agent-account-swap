@@ -68,6 +68,10 @@ class SessionExpired(BillingSessionError):
     """The session key no longer authenticates (signed out / rotated)."""
 
 
+class SessionInvalid(SessionExpired):
+    """The site says the session itself is over (``account_session_invalid``)."""
+
+
 class PermissionDenied(SessionExpired):
     """A 403 ``permission_error``: the session may be fine but lack access.
 
@@ -353,6 +357,10 @@ def error_code(body: str) -> str | None:
     return None
 
 
+# claude.ai sends it as a 403 "permission_error" (seen 2026-12-23).
+_SESSION_INVALID_CODE = "account_session_invalid"
+
+
 def parse_response(status: int, body: str, path: str, *, posted: bool = False, site: str = "claude.ai") -> object:
     """A web-session response as data, or the error it means.
 
@@ -364,6 +372,8 @@ def parse_response(status: int, body: str, path: str, *, posted: bool = False, s
             raise SessionBlocked(f"{site} refused ({status}); retry later")
         if status == 404:
             raise FileNotFoundError(path)
+        if status in (401, 403) and error_code(body) == _SESSION_INVALID_CODE:
+            raise SessionInvalid(f"{site} session is over ({status})")
         if status == 403 and '"permission_error"' in body:
             raise PermissionDenied(f"{site} refused access ({status})")
         if status in (401, 403):
@@ -907,6 +917,39 @@ async def _nd_cookies(browser) -> list[dict]:
         }
         for c in raw
     ]
+
+
+_SESSION_COOKIES = frozenset({"sessionKey", "sessionKeyLC", "lastActiveOrg"})
+
+
+async def _nd_drop_dead_session(browser, orgs_fetch, out, domain: str = "claude.ai") -> bool:
+    """Remove a session the site has ended from the profile; True if one was.
+
+    With such a session still in the profile, claude.ai's login page asks for
+    the old account's data, is refused, and stays blank: no email field ever
+    appears (2026-12-23, one account). Only a session the site itself calls
+    invalid is removed; a block, a timeout or a missing permission leaves it.
+    """
+    from nodriver import cdp
+
+    cookies = await _nd_cookies(browser)
+    key = _session_cookie(cookies, domain)
+    if not key:
+        return False
+    try:
+        orgs_fetch(key)
+    except SessionInvalid:
+        pass
+    except Exception:
+        return False
+    else:
+        return False
+    for c in cookies:
+        if c["name"] in _SESSION_COOKIES and c["domain"].lstrip(".").endswith(domain):
+            await browser.main_tab.send(cdp.network.delete_cookies(
+                name=c["name"], domain=c["domain"], path=c["path"]))
+    out("The saved session in this browser profile is over; starting from a clean login page.")
+    return True
 
 
 def _norm_path(value: str) -> str:
@@ -1482,6 +1525,10 @@ async def _nd_capture_session(
     profile.mkdir(parents=True, exist_ok=True)
 
     browser = await start_browser(profile, exe, email)
+    try:
+        await _nd_drop_dead_session(browser, orgs_fetch, out, site.cookie_domain)
+    except Exception:
+        pass  # the login page still gets its chance
     tab = await browser.get(site.login_url())
     if strict:
         out(f"Signing in to {site.name} as {email} hands-free (up to {int(timeout_s)}s)...")
@@ -1586,6 +1633,10 @@ async def _nd_capture_any_session(
     profile.mkdir(parents=True, exist_ok=True)
 
     browser = await start_browser(profile, exe, email_hint or "any account")
+    try:
+        await _nd_drop_dead_session(browser, orgs_fetch, out)
+    except Exception:
+        pass  # the login page still gets its chance
     tab = await browser.get(f"{CLAUDE}/login")
     label = email_hint or "any account"
     out(f"Sign in to claude.ai as {label} in the window that opened (waiting {int(timeout_s)}s)...")

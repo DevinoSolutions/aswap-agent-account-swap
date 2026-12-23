@@ -431,6 +431,76 @@ class TestPrefillEmail:
         assert bs._start_prefill(FakeTab(), "7", print) is None
 
 
+_ENDED = json.dumps({"type": "error", "error": {
+    "type": "permission_error", "message": "Invalid authorization",
+    "details": {"error_code": "account_session_invalid"}}})
+
+
+class TestDeadSessionInTheProfile:
+    """2026-12-23: a profile holding a session claude.ai had ended got a blank
+    login page, so the sign-in never found the email field."""
+
+    def _capture(self, tmp_path, monkeypatch, answer):
+        import asyncio
+        from types import SimpleNamespace
+
+        log: list = []
+        jar = [("sessionKey", "old", ".claude.ai"), ("lastActiveOrg", "org", ".claude.ai"),
+               ("cf_clearance", "x", ".claude.ai"), ("sessionKey", "other", ".example.com")]
+
+        class Tab:
+            async def send(self, command):
+                params = next(command)["params"]
+                log.append(("delete", params["name"], params["domain"]))
+                jar[:] = [c for c in jar if (c[0], c[2]) != (params["name"], params["domain"])]
+
+        class Cookies:
+            async def get_all(self):
+                return [SimpleNamespace(name=n, value=v, domain=d, path="/") for n, v, d in jar]
+
+        class Browser:
+            main_tab, cookies = Tab(), Cookies()
+
+            async def get(self, url):
+                log.append(("open", url))
+                return self.main_tab
+
+        async def start(*a):
+            return Browser()
+
+        async def stop(browser):
+            pass
+
+        monkeypatch.setattr(bs, "start_browser", start)
+        monkeypatch.setattr(bs, "_nd_stop", stop)
+        monkeypatch.setattr(bs, "find_chrome", lambda chrome: "chrome")
+        monkeypatch.setattr(bs, "_start_prefill", lambda *a, **k: None)
+        with pytest.raises(bs.CaptureError):
+            asyncio.run(bs._nd_capture_session(
+                ("a@example.com", None), tmp_path, None, 0, 0, False, lambda m: None,
+                lambda key: answer(), lambda key: None))
+        return log
+
+    def test_an_ended_session_is_removed_before_the_login_page_opens(self, tmp_path, monkeypatch):
+        log = self._capture(
+            tmp_path, monkeypatch, lambda: bs.parse_response(403, _ENDED, "/api/organizations"))
+        assert log == [
+            ("delete", "sessionKey", ".claude.ai"), ("delete", "lastActiveOrg", ".claude.ai"),
+            ("open", bs.CLAUDE_AI_SITE.login_url())]
+
+    @pytest.mark.parametrize("status, body", [
+        (403, '{"error": {"type": "permission_error", "message": "no access"}}'),
+        (403, "<html>blocked</html>"),
+        (429, "{}"),
+        (500, "{}"),
+        (200, "[]"),
+    ])
+    def test_any_other_answer_leaves_the_session_alone(self, tmp_path, monkeypatch, status, body):
+        log = self._capture(
+            tmp_path, monkeypatch, lambda: bs.parse_response(status, body, "/api/organizations"))
+        assert log == [("open", bs.CLAUDE_AI_SITE.login_url())]
+
+
 class CheckingTab(FakeTab):
     """A login page whose browser check fails ``failures`` times."""
 
