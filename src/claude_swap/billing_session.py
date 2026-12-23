@@ -1087,6 +1087,7 @@ _AFTER_CONTINUE_JS = (
 )
 _CHECK_WAIT_S = 8.0  # how long to watch for the error after each Continue
 _CHECK_POLL_S = 0.5
+_BUTTON_WAIT_S = 30.0  # the Continue button; 5 s was too short on a busy PC
 
 
 async def _nd_after_continue(tab, wait_s: float = _CHECK_WAIT_S) -> str:
@@ -1105,6 +1106,19 @@ async def _nd_after_continue(tab, wait_s: float = _CHECK_WAIT_S) -> str:
         if loop.time() >= deadline:
             return ""
         await asyncio.sleep(_CHECK_POLL_S)
+
+
+async def _nd_need(tab, selector: str, what: str, timeout: float):
+    """The element ``selector`` names, or ``TimeoutError`` naming ``what``.
+
+    nodriver's ``Tab.select`` does not raise when nothing shows up in time: it
+    returns None, and the caller failed later with "AttributeError: 'NoneType'
+    object has no attribute 'focus'" (2026-12-23, two hands-free sign-ins).
+    """
+    element = await tab.select(selector, timeout=timeout)
+    if element is None:
+        raise TimeoutError(f"{what} did not appear within {timeout:g}s")
+    return element
 
 
 async def _nd_submit_email(
@@ -1129,14 +1143,14 @@ async def _nd_submit_email(
             )
             await asyncio.sleep(min(2.0 * attempt, 8.0) if wait_s else 0)
             await tab.reload()
-            field = await tab.select(_EMAIL_INPUT, timeout=30)
+            field = await _nd_need(tab, _EMAIL_INPUT, "the email field", 30)
             try:
                 await field.clear_input()
             except Exception:
                 pass
         await field.focus()
         await tab.send(cdp.input_.insert_text(email))
-        button = await tab.select(button_selector, timeout=5)
+        button = await _nd_need(tab, button_selector, "the Continue button", _BUTTON_WAIT_S)
         await button.click()
         if await _nd_after_continue(tab, wait_s) != "error":
             return True
@@ -1185,7 +1199,7 @@ async def _nd_prefill_email(
     import threading
 
     try:
-        field = await tab.select(_EMAIL_INPUT, timeout=wait_s)
+        field = await _nd_need(tab, _EMAIL_INPUT, "the email field", wait_s)
     except Exception:
         if strict:
             try:
@@ -1223,7 +1237,10 @@ async def _nd_prefill_email(
             )
         except Exception as e:
             if strict:
-                raise LoginWall(WALL_NO_FORM, f"could not submit the email: {type(e).__name__}") from None
+                # Only our own TimeoutError text is shown: another exception's
+                # could carry a URL.
+                why = str(e) if isinstance(e, TimeoutError) and str(e) else type(e).__name__
+                raise LoginWall(WALL_NO_FORM, f"could not submit the email: {why}") from None
             return False
         if strict and not sent:
             raise LoginWall(
