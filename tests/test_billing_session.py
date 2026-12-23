@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -446,7 +447,8 @@ class TestDeadSessionInTheProfile:
 
         log: list = []
         jar = [("sessionKey", "old", ".claude.ai"), ("lastActiveOrg", "org", ".claude.ai"),
-               ("cf_clearance", "x", ".claude.ai"), ("sessionKey", "other", ".example.com")]
+               ("cf_clearance", "x", ".claude.ai"), ("sessionKey", "other", ".example.com"),
+               ("sessionKey", "live", "claude.ai")]
 
         class Tab:
             async def send(self, command):
@@ -560,13 +562,15 @@ class TestPageEvidence:
     """2026-12-23: a sign-in stayed on the link page until its time ran out, and
     nothing said what the page had shown."""
 
-    def _save(self, tmp_path, text, title="Claude"):
+    def _save(self, tmp_path, text, **page):
         import asyncio
+
+        shown = {"path": "/magic-link", "title": "Claude", "text": text, "cut": False,
+                 "buttons": ["Continue"], "frames": ["newassets.hcaptcha.com"], **page}
 
         class Tab:
             async def evaluate(self, expression, return_by_value=False):
-                return json.dumps({"path": "/magic-link", "title": title, "text": text,
-                                   "buttons": ["Continue"], "frames": ["newassets.hcaptcha.com"]})
+                return json.dumps(shown)
 
             async def send(self, command):
                 return "cG5n"
@@ -582,19 +586,33 @@ class TestPageEvidence:
         assert path.with_suffix(".png").read_bytes() == b"png"
         assert str(path) in said[0]
 
-    @pytest.mark.parametrize("secret", ["123456", "123 456", "123-456", "1 2 3 4 5 6"])
-    def test_a_code_is_hidden_and_the_screenshot_left_out(self, tmp_path, secret):
-        path, _ = self._save(tmp_path, f"Your code is {secret}.")
-        assert "<code>" in path.read_text(encoding="utf-8")
-        assert secret not in path.read_text(encoding="utf-8")
+    @pytest.mark.parametrize("secret", [
+        "123456", "123 456", "123 - 456", "1\n2\n3\n4\n5\n6", "123\u00a0456", "A1B2C3",
+        "https://claude.ai/magic-link#x", "claude.ai/magic-link#abc:def", "abcDEF" * 6,
+        "a@example.com"])
+    def test_a_link_code_or_address_is_hidden_and_never_photographed(self, tmp_path, secret):
+        path, _ = self._save(tmp_path, f"Your code is {secret} for now")
+        text = json.loads(path.read_text(encoding="utf-8"))["text"]
+        assert "<hidden>" in text and not re.search(r"\d", text)
+        assert re.sub(r"<hidden>|\s|-", "", text) == "Yourcodeisfornow"
         assert not path.with_suffix(".png").exists()
 
-    def test_links_tokens_and_addresses_are_hidden(self, tmp_path):
-        token = "abcDEF" * 6
-        path, _ = self._save(
-            tmp_path, f"https://claude.ai/magic-link#x {token} sent to a@example.com")
-        text = json.loads(path.read_text(encoding="utf-8"))["text"]
-        assert text == "<link> <hidden> sent to <email>"
+    def test_a_filled_field_or_unread_text_is_never_photographed(self, tmp_path):
+        path, _ = self._save(tmp_path, "Enter your code", cut=True)
+        assert not path.with_suffix(".png").exists()
+
+    def test_a_page_past_the_sign_in_is_only_named(self, tmp_path):
+        import asyncio
+
+        class Tab:
+            async def evaluate(self, expression, return_by_value=False):
+                return json.dumps({"path": "/chat"})
+
+            async def send(self, command):
+                pytest.fail("a signed-in page was photographed")
+
+        path = asyncio.run(bs._nd_save_page(Tab(), tmp_path, "a@example.com", lambda m: None))
+        assert json.loads(path.read_text(encoding="utf-8"))["text"] == ""
 
     def test_only_the_last_ten_are_kept(self, tmp_path):
         folder = tmp_path / "login-evidence"

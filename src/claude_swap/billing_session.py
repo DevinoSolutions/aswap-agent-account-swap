@@ -965,11 +965,12 @@ def _process_commandlines() -> list[tuple[int, str]]:
                 ["powershell", "-NoProfile", "-Command",
                  "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | "
                  "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, errors="replace", timeout=30,
             ).stdout
         else:
             out = subprocess.run(
-                ["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=15
+                ["ps", "-eo", "pid=,args="], capture_output=True, text=True, errors="replace",
+                timeout=15,
             ).stdout
     except (OSError, subprocess.SubprocessError):
         return []
@@ -1439,12 +1440,18 @@ _WALL_KINDS = {
 }
 
 
-# A page can wait for a plain press before it goes on. Exact labels only, and
-# only on the page a sign-in link opens.
+# A page can wait for a plain press before it goes on. Exact labels only, only
+# on the page a sign-in link opens, and never beside a human check or a refusal:
+# the wall check runs in the same script, so the page cannot change in between.
 _PLAIN_BUTTON_JS = (
-    "(() => { if (!location.pathname.startsWith('/magic-link')) return '';"
-    " const b = [...document.querySelectorAll('button')].find(b => !b.disabled"
-    "   && b.getClientRects().length && getComputedStyle(b).visibility === 'visible'"
+    "(() => { if (!location.pathname.startsWith('/magic-link') || " + _WALL_JS + ") return '';"
+    " const on = e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible'"
+    "   && getComputedStyle(e).opacity !== '0';"
+    " if ([...document.querySelectorAll('iframe')].some(f => on(f) && f.getBoundingClientRect().height > 30"
+    "   && /hcaptcha|recaptcha|arkose|funcaptcha|challenges\\.cloudflare/i.test(f.src || ''))) return '';"
+    " if (/couldn.t|could not|can.t|cannot|unable|expired|invalid|no longer|error|wrong|denied|suspend|disabled/i"
+    "   .test((document.body && document.body.innerText) || '')) return '';"
+    " const b = [...document.querySelectorAll('button')].find(b => !b.disabled && on(b)"
     "   && /^(continue|sign in|log in|confirm)$/i.test((b.innerText || '').trim()));"
     " if (!b) return ''; const label = b.innerText.trim(); b.click(); return label; })()"
 )
@@ -1462,64 +1469,81 @@ async def _nd_press_plain_button(tab, out) -> bool:
     return True
 
 
+# Only sign-in pages are described: a signed-in page lists chat titles.
 _PAGE_JS = (
-    "JSON.stringify({path: location.pathname, title: document.title,"
-    " text: ((document.body && document.body.innerText) || '').slice(0, 4000),"
-    " buttons: [...document.querySelectorAll('button')].filter(b => b.getClientRects().length)"
-    "   .map(b => (b.innerText || '').trim().slice(0, 60) + (b.disabled ? ' (disabled)' : '')).slice(0, 20),"
-    " frames: [...document.querySelectorAll('iframe')].map(f => {"
-    "   try { return new URL(f.src).host } catch { return '' } }).slice(0, 20)})"
+    "JSON.stringify((() => { const p = location.pathname;"
+    " if (!['/login', '/magic-link', '/verify', '/phone', '/onboarding', '/cdn-cgi/']"
+    "      .some(x => p.startsWith(x))) return {path: p.split('/').slice(0, 2).join('/')};"
+    " const all = (document.body && document.body.innerText) || '';"
+    " return {path: p, title: document.title, text: all.slice(0, 4000),"
+    "  cut: all.length > 4000 || [...document.querySelectorAll('input')].some(i => i.value"
+    "    && !['hidden', 'submit', 'button', 'checkbox', 'radio'].includes(i.type)),"
+    "  buttons: [...document.querySelectorAll('button')].filter(b => b.getClientRects().length)"
+    "    .map(b => (b.innerText || '').trim().slice(0, 60) + (b.disabled ? ' (disabled)' : '')).slice(0, 20),"
+    "  frames: [...document.querySelectorAll('iframe')].map(f => {"
+    "    try { return new URL(f.src).host } catch { return '' } }).slice(0, 20)}; })())"
 )
-# A sign-in code: 4 to 8 digits, also written in groups ("123 456", "123-456").
-_PAGE_CODE = re.compile(r"(?<!\d)\d(?:[ \t-]?\d){3,7}(?!\d)")
 _PAGE_EVIDENCE_KEPT = 10
 
 
 def _page_redacted(text: str) -> str:
-    """Page text without links, long tokens, codes or email addresses."""
-    text = re.sub(r"https?://\S+", "<link>", text)
-    text = re.sub(r"\S+@\S+", "<email>", text)
-    text = re.sub(r"[A-Za-z0-9_\-+/=]{24,}", "<hidden>", text)
-    return _PAGE_CODE.sub("<code>", text)
+    """Page text without links, addresses, long tokens or anything with a digit
+    in it: a code can be written in many ways, so no digit is kept at all."""
+    text = re.sub(r"\S*(?:://|@|#)\S*", "<hidden>", text)
+    text = re.sub(r"\S*\d\S*", "<hidden>", text)
+    return re.sub(r"[A-Za-z_\-+/=]{24,}", "<hidden>", text)
 
 
 async def _nd_save_page(tab, root: Path, email: str, out) -> Path | None:
     """What the page showed when a hands-free sign-in stopped, for the next look.
 
-    Text, title, buttons and frame hosts, redacted, and a screenshot unless the
-    page showed something like a code. Never raises: it only explains a failure.
+    Title, text, buttons and frame hosts, redacted. A screenshot is added only
+    when nothing had to be hidden, no field was filled in and all the text was
+    read. Never raises and never holds the browser for long: it only explains a
+    failure.
     """
     import asyncio
+
+    folder = root / "login-evidence"
+    try:
+        path = await asyncio.wait_for(_nd_write_page(tab, folder, email), 25)
+        out(f"Saved what the page showed: {path}")
+    except Exception:
+        path = None
+    try:
+        for old in sorted(folder.glob("*.json"))[:-_PAGE_EVIDENCE_KEPT]:
+            old.unlink(missing_ok=True)
+            old.with_suffix(".png").unlink(missing_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+async def _nd_write_page(tab, folder: Path, email: str) -> Path:
     import base64
 
     from nodriver import cdp
 
-    try:
-        page = json.loads(await asyncio.wait_for(tab.evaluate(_PAGE_JS, return_by_value=True), 20))
-        raw = f"{page['title']}\n{page['text']}"
-        shown = {
-            "at": _now_iso(), "path": _page_redacted(page["path"]),
-            "title": _page_redacted(page["title"]), "text": _page_redacted(page["text"]),
-            "buttons": [_page_redacted(b) for b in page["buttons"]], "frames": page["frames"],
-        }
-        folder = root / "login-evidence"
-        folder.mkdir(parents=True, exist_ok=True)
-        stem = f"{time.strftime('%Y%m%dT%H%M%S')}-{re.sub(r'[^A-Za-z0-9.]+', '_', email)}"
-        path = folder / f"{stem}.json"
-        path.write_text(json.dumps(shown, indent=2, ensure_ascii=False), encoding="utf-8")
-        if not _PAGE_CODE.search(raw):
-            png = await asyncio.wait_for(tab.send(cdp.page.capture_screenshot("png")), 20)
-            (folder / f"{stem}.png").write_bytes(base64.b64decode(png))
-    except Exception:
-        return None
-    finally:
+    page = json.loads(await tab.evaluate(_PAGE_JS, return_by_value=True))
+    title, text = page.get("title", ""), page.get("text", "")
+    buttons = page.get("buttons", [])
+    shown = {
+        "at": _now_iso(), "path": _page_redacted(page["path"]),
+        "title": _page_redacted(title), "text": _page_redacted(text),
+        "buttons": [_page_redacted(b) for b in buttons], "frames": page.get("frames", []),
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = f"{time.strftime('%Y%m%dT%H%M%S')}-{re.sub(r'[^A-Za-z0-9.]+', '_', email)}"
+    path = folder / f"{stem}.json"
+    path.write_text(json.dumps(shown, indent=2, ensure_ascii=False), encoding="utf-8")
+    plain = (shown["path"], shown["title"], shown["text"], shown["buttons"]) \
+        == (page["path"], title, text, buttons)
+    if "text" in page and plain and not page.get("cut", True):
         try:
-            for old in sorted((root / "login-evidence").glob("*.json"))[:-_PAGE_EVIDENCE_KEPT]:
-                old.unlink(missing_ok=True)
-                old.with_suffix(".png").unlink(missing_ok=True)
-        except OSError:
-            pass
-    out(f"Saved what the page showed: {path}")
+            png = await tab.send(cdp.page.capture_screenshot("png"))
+            path.with_suffix(".png").write_bytes(base64.b64decode(png))
+        except Exception:
+            pass  # the text is saved
     return path
 
 
