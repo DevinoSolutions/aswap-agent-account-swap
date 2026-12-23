@@ -919,7 +919,7 @@ async def _nd_cookies(browser) -> list[dict]:
     ]
 
 
-_SESSION_COOKIES = frozenset({"sessionKey", "sessionKeyLC", "lastActiveOrg"})
+_SESSION_COOKIES = frozenset({"sessionKeyLC", "lastActiveOrg"})
 
 
 async def _nd_drop_dead_session(browser, orgs_fetch, out, domain: str = "claude.ai") -> bool:
@@ -945,7 +945,8 @@ async def _nd_drop_dead_session(browser, orgs_fetch, out, domain: str = "claude.
     else:
         return False
     for c in cookies:
-        if c["name"] in _SESSION_COOKIES and c["domain"].lstrip(".").endswith(domain):
+        ended = c["name"] in _SESSION_COOKIES or (c["name"] == "sessionKey" and c["value"] == key)
+        if ended and c["domain"].lstrip(".").endswith(domain):
             await browser.main_tab.send(cdp.network.delete_cookies(
                 name=c["name"], domain=c["domain"], path=c["path"]))
     out("The saved session in this browser profile is over; starting from a clean login page.")
@@ -1438,6 +1439,90 @@ _WALL_KINDS = {
 }
 
 
+# A page can wait for a plain press before it goes on. Exact labels only, and
+# only on the page a sign-in link opens.
+_PLAIN_BUTTON_JS = (
+    "(() => { if (!location.pathname.startsWith('/magic-link')) return '';"
+    " const b = [...document.querySelectorAll('button')].find(b => !b.disabled"
+    "   && b.getClientRects().length && getComputedStyle(b).visibility === 'visible'"
+    "   && /^(continue|sign in|log in|confirm)$/i.test((b.innerText || '').trim()));"
+    " if (!b) return ''; const label = b.innerText.trim(); b.click(); return label; })()"
+)
+
+
+async def _nd_press_plain_button(tab, out) -> bool:
+    """Press the link page's own "Continue" (or alike); True if one was there."""
+    try:
+        label = await tab.evaluate(_PLAIN_BUTTON_JS, return_by_value=True)
+    except Exception:
+        return False  # navigating; look again next poll
+    if not isinstance(label, str) or not label:
+        return False
+    out(f'The sign-in page showed a "{label}" button; pressed it.')
+    return True
+
+
+_PAGE_JS = (
+    "JSON.stringify({path: location.pathname, title: document.title,"
+    " text: ((document.body && document.body.innerText) || '').slice(0, 4000),"
+    " buttons: [...document.querySelectorAll('button')].filter(b => b.getClientRects().length)"
+    "   .map(b => (b.innerText || '').trim().slice(0, 60) + (b.disabled ? ' (disabled)' : '')).slice(0, 20),"
+    " frames: [...document.querySelectorAll('iframe')].map(f => {"
+    "   try { return new URL(f.src).host } catch { return '' } }).slice(0, 20)})"
+)
+# A sign-in code: 4 to 8 digits, also written in groups ("123 456", "123-456").
+_PAGE_CODE = re.compile(r"(?<!\d)\d(?:[ \t-]?\d){3,7}(?!\d)")
+_PAGE_EVIDENCE_KEPT = 10
+
+
+def _page_redacted(text: str) -> str:
+    """Page text without links, long tokens, codes or email addresses."""
+    text = re.sub(r"https?://\S+", "<link>", text)
+    text = re.sub(r"\S+@\S+", "<email>", text)
+    text = re.sub(r"[A-Za-z0-9_\-+/=]{24,}", "<hidden>", text)
+    return _PAGE_CODE.sub("<code>", text)
+
+
+async def _nd_save_page(tab, root: Path, email: str, out) -> Path | None:
+    """What the page showed when a hands-free sign-in stopped, for the next look.
+
+    Text, title, buttons and frame hosts, redacted, and a screenshot unless the
+    page showed something like a code. Never raises: it only explains a failure.
+    """
+    import asyncio
+    import base64
+
+    from nodriver import cdp
+
+    try:
+        page = json.loads(await asyncio.wait_for(tab.evaluate(_PAGE_JS, return_by_value=True), 20))
+        raw = f"{page['title']}\n{page['text']}"
+        shown = {
+            "at": _now_iso(), "path": _page_redacted(page["path"]),
+            "title": _page_redacted(page["title"]), "text": _page_redacted(page["text"]),
+            "buttons": [_page_redacted(b) for b in page["buttons"]], "frames": page["frames"],
+        }
+        folder = root / "login-evidence"
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = f"{time.strftime('%Y%m%dT%H%M%S')}-{re.sub(r'[^A-Za-z0-9.]+', '_', email)}"
+        path = folder / f"{stem}.json"
+        path.write_text(json.dumps(shown, indent=2, ensure_ascii=False), encoding="utf-8")
+        if not _PAGE_CODE.search(raw):
+            png = await asyncio.wait_for(tab.send(cdp.page.capture_screenshot("png")), 20)
+            (folder / f"{stem}.png").write_bytes(base64.b64decode(png))
+    except Exception:
+        return None
+    finally:
+        try:
+            for old in sorted((root / "login-evidence").glob("*.json"))[:-_PAGE_EVIDENCE_KEPT]:
+                old.unlink(missing_ok=True)
+                old.with_suffix(".png").unlink(missing_ok=True)
+        except OSError:
+            pass
+    out(f"Saved what the page showed: {path}")
+    return path
+
+
 class _WallWatch:
     """Counts consecutive sightings of one page wall.
 
@@ -1543,6 +1628,7 @@ async def _nd_capture_session(
         await _nd_stop(browser)
         raise
     walls = _WallWatch() if strict else None
+    pressed = False
 
     rejected: set[str] = set()
     deadline = time.monotonic() + timeout_s
@@ -1553,6 +1639,8 @@ async def _nd_capture_session(
                 if wall is not None:
                     raise wall
                 await walls.check(tab)
+                if not walls.kind and not pressed:
+                    pressed = await _nd_press_plain_button(tab, out)
             cookies = await _nd_cookies(browser)
             key = _session_cookie(cookies, site.cookie_domain)
             if key and key not in rejected:
@@ -1602,6 +1690,8 @@ async def _nd_capture_session(
         # The mailbox watcher first: during the browser's shutdown awaits it
         # could still open a link that just arrived.
         _stop_prefill(prefill)
+        if strict:
+            await _nd_save_page(tab, root, email, out)
         await _nd_stop(browser)
         raise
     except Exception as e:
